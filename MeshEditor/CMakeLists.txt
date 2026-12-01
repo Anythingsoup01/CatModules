@@ -4,4 +4,5 @@ catmodule_add(MeshEditor
   SOURCES
     src/MeshEditor/MeshEditorModule.cpp
     src/MeshEditor/MeshEditorPanel.cpp
+    src/MeshEditor/MeshOps.cpp
 )
