@@ -12,6 +12,7 @@
 #include "CatEngine/Project/Project.h"
 #include "CatEngine/Renderer/RenderCommand.h"
 #include "CatEngine/Renderer/Renderer2D.h"
+#include "CatEngine/Renderer/Renderer3D.h"
 #include "CatEngine/Renderer/Texture.h"
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -164,6 +165,9 @@ void ShaderEditorPanel::SaveState(YAML::Emitter &out) const {
   out << YAML::Key << "PreviewTexture" << YAML::Value << m_PreviewTexture;
   out << YAML::Key << "PreviewRegion" << YAML::Value << m_PreviewRegion;
   out << YAML::Key << "PreviewColor" << YAML::Value << m_PreviewColor;
+  out << YAML::Key << "PreviewMesh" << YAML::Value << m_PreviewMesh;
+  out << YAML::Key << "PreviewYaw" << YAML::Value << m_PreviewYaw;
+  out << YAML::Key << "PreviewPitch" << YAML::Value << m_PreviewPitch;
 }
 
 void ShaderEditorPanel::LoadState(const YAML::Node &state) {
@@ -177,6 +181,9 @@ void ShaderEditorPanel::LoadState(const YAML::Node &state) {
   m_PreviewTexture = state["PreviewTexture"].as<AssetHandle>(AssetHandle(0));
   m_PreviewRegion = state["PreviewRegion"].as<std::string>("");
   m_PreviewColor = state["PreviewColor"].as<glm::vec4>(glm::vec4(1.0f));
+  m_PreviewMesh = state["PreviewMesh"].as<AssetHandle>(AssetHandle(0));
+  m_PreviewYaw = state["PreviewYaw"].as<float>(0.6f);
+  m_PreviewPitch = state["PreviewPitch"].as<float>(0.35f);
   m_FitPending = false; // the saved view, not a fitted one
 }
 
@@ -323,6 +330,22 @@ void ShaderEditorPanel::DrawToolbar(ShaderAsset &shader) {
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
     ImGui::SetTooltip(dirty ? "Write the .catshader (Ctrl+S)" : "No unsaved changes");
 
+  // What it shades.
+  ImGui::SameLine(0.0f, 16.0f);
+  ImGui::SetNextItemWidth(120.0f);
+  if (ImGui::BeginCombo("##Target", ShaderTargetName(shader.Target))) {
+    for (ShaderTarget t : {ShaderTarget::Sprite, ShaderTarget::LitMesh, ShaderTarget::UnlitMesh})
+      if (ImGui::Selectable(ShaderTargetName(t), shader.Target == t) && shader.Target != t) {
+        shader.Target = t;
+        MarkEdited();
+        m_CompileAt = ImGui::GetTime(); // now: the wrapper changed, not the code being typed
+      }
+    ImGui::EndCombo();
+  }
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+    ImGui::SetTooltip("What it draws: sprites (Sprite Renderer > Shader), or meshes through a Material\n"
+                      "(Lit Mesh: the scene's lights shade what Surface() returns; Unlit Mesh: it's the final colour)");
+
   if (shader.Mode == ShaderAuthoring::Nodes) {
     ImGui::SameLine(0.0f, 16.0f);
     if (ImGui::Button("Fit"))
@@ -378,7 +401,7 @@ void ShaderEditorPanel::DrawCodeEditor(ShaderAsset &shader) {
   auto am = Project::GetActive()->GetEditorAssetManager();
   const std::filesystem::path source = Project::GetAssetDirectory() / am->GetMetaData(m_Shader).SourceFilePath;
   std::string prefix, suffix;
-  ShaderAsset::GetSurfaceWrapper(prefix, suffix);
+  ShaderAsset::GetSurfaceWrapper(shader.Target, prefix, suffix);
   m_CodeEditor.SetLanguage("glsl");
   if (!m_CodeEditor.OnAction) // Vim's :w (and :wq: the panel stays, it's not a file tab)
     m_CodeEditor.OnAction = [this](VimHost::Action action) {
@@ -839,7 +862,7 @@ void ShaderEditorPanel::RenderPreview(ShaderAsset &shader) {
     FramebufferSpecification spec;
     spec.Width = kSize;
     spec.Height = kSize;
-    spec.Attachments = {FramebufferTextureFormat::RGBA8};
+    spec.Attachments = {FramebufferTextureFormat::RGBA8, FramebufferTextureFormat::Depth};
     m_PreviewFramebuffer = Framebuffer::Create(spec);
   }
 
@@ -869,6 +892,11 @@ void ShaderEditorPanel::RenderPreview(ShaderAsset &shader) {
     if (texture && type == AssetType::Texture2D)
       pixels = glm::vec2(texture->GetWidth(), texture->GetHeight());
   }
+  if (IsMeshTarget(shader.Target)) {
+    RenderMeshPreview(shader, texture);
+    return;
+  }
+
   // Fit the image's shape into the preview.
   const float aspect = pixels.y > 0.0f ? pixels.x / pixels.y : 1.0f;
   const glm::vec2 quad = aspect >= 1.0f ? glm::vec2(0.86f, 0.86f / aspect) : glm::vec2(0.86f * aspect, 0.86f);
@@ -894,6 +922,36 @@ void ShaderEditorPanel::RenderPreview(ShaderAsset &shader) {
   m_PreviewFramebuffer->Unbind();
 }
 
+// A mesh shader on the preview mesh: a perspective view orbiting it, the default light.
+void ShaderEditorPanel::RenderMeshPreview(ShaderAsset &shader, const Ref<Texture2D> &texture) {
+  CE_PROFILE_FUNCTION();
+  Ref<Mesh> mesh = MeshLibrary::Get(m_PreviewMesh);
+  if (!mesh)
+    mesh = MeshLibrary::Get(MeshLibrary::GetPrimitiveHandle(MeshPrimitive::Sphere));
+  const glm::vec3 center = (mesh->GetBoundsMin() + mesh->GetBoundsMax()) * 0.5f;
+  const float radius = std::max(glm::length(mesh->GetBoundsMax() - mesh->GetBoundsMin()) * 0.5f, 0.01f);
+  const float distance = radius / std::sin(glm::radians(18.0f)); // fits a 36-degree view
+  const glm::vec3 eye = center + distance * glm::vec3(std::cos(m_PreviewPitch) * std::sin(m_PreviewYaw), std::sin(m_PreviewPitch),
+                                                      std::cos(m_PreviewPitch) * std::cos(m_PreviewYaw));
+  const glm::mat4 view = glm::lookAt(eye, center, glm::vec3(0.0f, 1.0f, 0.0f));
+  const glm::mat4 projection = glm::perspective(glm::radians(36.0f), 1.0f, distance * 0.05f, distance * 4.0f);
+
+  m_PreviewFramebuffer->Bind();
+  RenderCommand::Clear({0.11f, 0.115f, 0.13f, 1.0f});
+  LightEnvironment lights = LightEnvironment::Default();
+  // The light from over the viewer's right shoulder, wherever the orbit is.
+  lights.Directional->Direction = glm::normalize(center - eye + glm::vec3(view[0][0], view[1][0], view[2][0]) * -0.6f * distance +
+                                                 glm::vec3(0.0f, -0.8f * distance, 0.0f));
+  Renderer3D::BeginScene(projection * view, eye, lights);
+  SurfaceMaterial surface;
+  surface.Program = shader.GetProgram();
+  surface.Color = m_PreviewColor;
+  surface.Texture = texture;
+  Renderer3D::DrawMesh(glm::mat4(1.0f), mesh, surface);
+  Renderer3D::EndScene();
+  m_PreviewFramebuffer->Unbind();
+}
+
 void ShaderEditorPanel::DrawPreview(ShaderAsset &shader) {
   CE_PROFILE_FUNCTION();
   RenderPreview(shader);
@@ -904,6 +962,15 @@ void ShaderEditorPanel::DrawPreview(ShaderAsset &shader) {
   ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (ImGui::GetContentRegionAvail().x - 8.0f - side) * 0.5f));
   ImGui::Image((ImTextureID)(uint64_t)m_PreviewFramebuffer->GetColorAttachmentImGuiID(0), ImVec2(side, side),
                ImVec2(0, 1), ImVec2(1, 0));
+  if (IsMeshTarget(shader.Target)) { // drag to turn the mesh
+    if (ImGui::IsItemHovered() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+      const ImVec2 delta = ImGui::GetIO().MouseDelta;
+      m_PreviewYaw -= delta.x * 0.01f;
+      m_PreviewPitch = std::clamp(m_PreviewPitch + delta.y * 0.01f, -1.45f, 1.45f);
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal) && !ImGui::IsMouseDown(ImGuiMouseButton_Left))
+      ImGui::SetTooltip("Drag to turn it");
+  }
   if (!shader.GetProgram()) {
     const ImVec2 min = ImGui::GetItemRectMin();
     ImGui::GetWindowDrawList()->AddText(min + ImVec2(8, 8), ImGui::GetColorU32(EditorTheme::Error), "Not compiled yet");
@@ -963,19 +1030,54 @@ void ShaderEditorPanel::DrawPreview(ShaderAsset &shader) {
   }
   ImGuiDraw::ColorEdit4("Vertex Color", m_PreviewColor);
 
-  // NOTE(3D): enable once there are meshes to draw (quad, cube, sphere, project meshes).
-  ImGui::BeginDisabled();
-  int mesh = 0;
-  ImGuiDraw::Combo("Preview Mesh", mesh, {"Quad (2D)"});
-  ImGui::EndDisabled();
-  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip("Coming with 3D: preview the shader on a cube, a sphere or a project mesh");
+  // What a mesh shader is shown on: a primitive, or one of the project's meshes.
+  if (IsMeshTarget(shader.Target)) {
+    auto am = Project::GetActive()->GetEditorAssetManager();
+    const AssetHandle sphere = MeshLibrary::GetPrimitiveHandle(MeshPrimitive::Sphere);
+    const AssetHandle current = MeshLibrary::Get(m_PreviewMesh) ? m_PreviewMesh : sphere;
+    std::string name = MeshLibrary::IsPrimitive(current) ? MeshLibrary::GetPrimitiveName(MeshLibrary::GetPrimitive(current))
+                                                         : am->GetMetaData(current).AssetName;
+    ImGuiDraw::PropertyLabel("Preview Mesh");
+    ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - 8.0f));
+    if (ImGui::BeginCombo("##PreviewMesh", name.c_str())) {
+      for (int p = 1; p < (int)MeshPrimitive::Count; ++p) {
+        const AssetHandle h = MeshLibrary::GetPrimitiveHandle((MeshPrimitive)p);
+        if (ImGui::Selectable(MeshLibrary::GetPrimitiveName((MeshPrimitive)p), current == h))
+          m_PreviewMesh = h;
+      }
+      std::vector<std::pair<std::string, AssetHandle>> meshes;
+      for (const auto &[h, meta] : am->GetAssetRegistry())
+        if (meta.Type == AssetType::Mesh)
+          meshes.emplace_back(meta.AssetName, h);
+      std::sort(meshes.begin(), meshes.end());
+      if (!meshes.empty())
+        ImGui::Separator();
+      for (const auto &[meshName, h] : meshes) {
+        ImGui::PushID((int)(uint64_t)h);
+        if (ImGui::Selectable(meshName.c_str(), current == h))
+          m_PreviewMesh = h;
+        ImGui::PopID();
+      }
+      ImGui::EndCombo();
+    }
+  } else {
+    ImGui::BeginDisabled();
+    int mesh = 0;
+    ImGuiDraw::Combo("Preview Mesh", mesh, {"Quad (2D)"});
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("Sprite shaders preview on a quad. Set the Target (toolbar) to a mesh one to pick a mesh.");
+  }
 
   ImGui::Spacing();
   ImGui::SeparatorText("Usage");
   ImGui::PushStyleColor(ImGuiCol_Text, EditorTheme::TextMuted);
-  ImGui::TextWrapped("Drop this shader on a Sprite Renderer's Shader field. Edits apply to the scene as "
-                     "soon as they compile; Save writes them to disk.");
+  if (IsMeshTarget(shader.Target))
+    ImGui::TextWrapped("Pick this shader in a Material (Assets > Create Material, then its Shader field), and the "
+                       "material in a Mesh Renderer. Edits apply as soon as they compile; Save writes them to disk.");
+  else
+    ImGui::TextWrapped("Drop this shader on a Sprite Renderer's Shader field. Edits apply to the scene as "
+                       "soon as they compile; Save writes them to disk.");
   ImGui::PopStyleColor();
   ImGui::Unindent(8.0f);
 }

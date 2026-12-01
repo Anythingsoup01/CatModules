@@ -10,3 +10,4 @@ add_custom_target(CatModules) # builds every module
 # In dependency order: a module is added after the ones it requires.
 add_subdirectory(CodeEditor)
 add_subdirectory(ShaderEditor)
+add_subdirectory(MeshEditor)

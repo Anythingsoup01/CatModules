@@ -22,8 +22,9 @@ namespace CatEngine {
 // right-drag to pan, the wheel zooms around the cursor (Fit / 100% in the toolbar), Delete
 // removes the selected node.
 //
-// NOTE(3D): the preview only draws a quad. When 3D lands, "Preview Mesh" (disabled for now) picks
-// the mesh: quad, cube, sphere, or one of the project's meshes, with an orbit camera.
+// Target (toolbar): Sprite, Lit Mesh or Unlit Mesh (see ShaderAsset). A sprite shader previews on a
+// quad; a mesh shader on a mesh (a primitive or a project mesh: Preview Mesh), lit by a default
+// light; drag the preview to turn it.
 // ---------------------------------------------------------------------------------------------
 class ShaderEditorPanel : public EditorPanel {
 public:
@@ -45,6 +46,7 @@ private:
   void DrawNodeEditor(ShaderAsset &shader);
   void DrawPreview(ShaderAsset &shader);
   void RenderPreview(ShaderAsset &shader);
+  void RenderMeshPreview(ShaderAsset &shader, const Ref<Texture2D> &texture);
 
   void Save();
   // Unsaved changes: an edit, or a mode other than the one on disk (switching back undoes it).
@@ -88,6 +90,8 @@ private:
   AssetHandle m_PreviewTexture = 0;
   std::string m_PreviewRegion;
   glm::vec4 m_PreviewColor{1.0f};   // the preview's vertex colour (IN.Color)
+  AssetHandle m_PreviewMesh = 0;    // mesh targets: what the preview draws (0: the sphere)
+  float m_PreviewYaw = 0.6f, m_PreviewPitch = 0.35f; // the preview's orbit (radians)
 
   // Node canvas
   glm::vec2 m_Scroll{0.0f};        // screen offset of the canvas origin

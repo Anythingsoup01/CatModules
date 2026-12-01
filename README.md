@@ -7,7 +7,8 @@ or off takes a restart, not a rebuild.
 | Module | What it adds | Needs |
 |---|---|---|
 | `CodeEditor` | The Sources panel: scripts and text files with highlighting, VS Code or Vim (LazyVim) keys, and language servers (clangd, glsl_analyzer) | |
-| `ShaderEditor` | Shader assets as code or a node graph, with a live preview | `CodeEditor` |
+| `ShaderEditor` | Shader assets as code or a node graph (sprite, lit mesh or unlit mesh targets), with a live 2D or 3D preview | `CodeEditor` |
+| `MeshEditor` | Meshes in a view of their own: materials or clay shading, wireframe, grid, bounds, submeshes | |
 
 ## Turning modules on and off
 
