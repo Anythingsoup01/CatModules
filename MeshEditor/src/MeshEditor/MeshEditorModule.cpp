@@ -8,7 +8,7 @@
 
 namespace CatEngine {
 
-// Meshes in a view of their own (and, as it grows, modelling, UV mapping and texture painting).
+// Meshes: modelling them, mapping their UVs, painting their textures, exporting them.
 class MeshEditorModule : public EngineModule {
 public:
   void OnLoad() override {

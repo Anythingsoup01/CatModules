@@ -8,7 +8,7 @@ or off takes a restart, not a rebuild.
 |---|---|---|
 | `CodeEditor` | The Sources panel: scripts and text files with highlighting, VS Code or Vim (LazyVim) keys, and language servers (clangd, glsl_analyzer) | |
 | `ShaderEditor` | Shader assets as code or a node graph (sprite, lit mesh or unlit mesh targets), with a live 2D or 3D preview | `CodeEditor` |
-| `MeshEditor` | View and model meshes: Blender-style edit mode (vertex / edge / face selection, G / R / S with axis locks, extrude, inset, delete, merge, flip, undo), saved as `.catmesh` and live in the scene | |
+| `MeshEditor` | Model meshes (Blender-style edit mode, tool strip and sidebar: select, move / rotate / scale, extrude, inset, delete, merge), map UVs (seams, LSCM unwrap, smart / cube / view projection, packing, a UV editor), paint textures Substance-style (colour, roughness, metallic), export OBJ | |
 
 ## Turning modules on and off
 

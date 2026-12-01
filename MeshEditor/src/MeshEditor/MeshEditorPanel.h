@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MeshEditor/MeshOps.h"
+#include "MeshEditor/TexturePainter.h"
 
 #include "CatEngine/AssetManager/Asset.h"
 #include "CatEngine/Editor/EditorPanel.h"
@@ -27,8 +28,14 @@ namespace CatEngine {
 //   E               extrude the selected faces (then move them along their normal)
 //   I               inset the selected faces (the mouse sets how far)
 //   X, Delete       delete (what by the selection mode); M merges vertices at their centre
-//   Ctrl+Z / Ctrl+Shift+Z undo / redo, Ctrl+S saves
+//   Ctrl+Z / Ctrl+Shift+Z undo / redo, Ctrl+S saves, F frames the selection
 //   middle-drag or Alt+drag orbits, right-drag pans
+//   UVs: seams (Mark / Clear Seam), Unwrap, Smart / Cube / View projection, Pack; the UV editor
+//   beside the view (click / box select faces, G / R / S, the wheel zooms, middle-drag pans)
+//
+// Paint mode, after Substance Painter: a material brush painting colour, roughness and metallic
+// onto the mesh (its UVs mustn't overlap). Drag paints; [ / ] size, E eraser, Ctrl+Z undo.
+// Saved as <Mesh>_BaseColor.png and <Mesh>_MetallicRoughness.png with a <Mesh>_Painted material.
 //
 // Edits show at once. A .catmesh (made here) updates everywhere it's used as it's edited, and
 // Save writes it. A model file (.glb, .obj...) or a primitive is saved as a new .catmesh.
@@ -43,9 +50,11 @@ public:
   static bool IsFocused(); // its keys are its own (EditorExtensions keyboard capture)
 
 private:
-  enum class Mode { Object = 0, Edit };
+  enum class Mode { Object = 0, Edit, Paint };
   enum class Tool { None = 0, Grab, Rotate, Scale, Inset };
   enum class Shading : int { Materials = 0, Clay };
+  // The tool strip on the left of the view (as in Blender): what a drag in the view does.
+  enum class ActiveTool : int { Select = 0, Move, Rotate, Scale, Extrude, Inset, Count };
   struct Snapshot {
     PolyMesh Mesh;
     MeshOps::Selection Selection;
@@ -62,7 +71,8 @@ private:
 
   // ---- Editing ----
   void SwitchTo(AssetHandle mesh); // asks first if there are unsaved edits
-  bool BeginEdit();                // loads the editable form of m_Mesh
+  bool LoadEditable();             // m_Poly: the editable form of m_Mesh (if not loaded already)
+  bool BeginEdit();                // edit mode (loading the editable form)
   void EndEdit();                  // back to object mode (the edits are kept until saved or reverted)
   void DiscardEdits();
   bool Save();
@@ -72,6 +82,32 @@ private:
   void OnMeshChanged();            // the preview (and a live .catmesh) rebuilt
   void HandleEditInput(bool hovered, const glm::vec2 &mouse);
   void HandleEditKeys(const glm::vec2 &mouse);
+  void FrameSelection();           // F: the selection (or the whole mesh) fills the view
+  void StartExtrude(const glm::vec2 &mouse);
+  void StartInset(const glm::vec2 &mouse);
+  void DrawToolStrip(const glm::vec2 &viewMin);
+  void DrawItemPanel();            // the selection's median, typed in (Blender's N panel)
+  bool ExportOBJ();
+
+  // ---- UVs (MeshEditorUVPaint.cpp) ----
+  void DrawUVSidebar();
+  void DrawUVEditor(const glm::vec2 &size);
+  glm::vec2 UVToScreen(const glm::vec2 &uv) const;
+  glm::vec2 ScreenToUV(const glm::vec2 &screen) const;
+  int FaceAtUV(const glm::vec2 &uv) const;
+  void BeginUVTool(Tool tool, const glm::vec2 &mouse);
+  void UpdateUVTool(const glm::vec2 &mouse);
+  void EndUVTool(bool confirm);
+  void ApplyUVOperation(const char *name, const std::function<void(const std::vector<uint32_t> &)> &op);
+
+  // ---- Paint (MeshEditorUVPaint.cpp) ----
+  bool BeginPaint();
+  void DrawPaintSidebar();
+  void HandlePaintInput(bool hovered, const glm::vec2 &mouse);
+  void DrawBrushCursor(const glm::vec3 &eye);
+  bool SavePaint();
+  void PaintPaths(std::filesystem::path &dir, std::string &base) const;
+  float BrushRadiusAt(const glm::vec3 &point) const; // the brush's size in world units there
 
   // ---- Picking (screen pixels) ----
   bool Project(const glm::vec3 &p, glm::vec2 &screen) const;
@@ -141,6 +177,35 @@ private:
   PolyMesh m_ToolBase;      // what the tool transforms from (after an extrude's copy)
   glm::vec3 m_Pivot{0.0f};
   glm::vec2 m_ToolStartMouse{0.0f};
+
+  ActiveTool m_ActiveTool = ActiveTool::Select;
+  bool m_ToolFromDrag = false; // the tool came from a drag (the tool strip): it ends on release
+
+  // UV editor
+  bool m_ShowUVEditor = true;
+  bool m_UVHovered = false;          // (last frame: which view the keys belong to)
+  glm::vec2 m_UVViewMin{0.0f}, m_UVViewSize{1.0f};
+  glm::vec2 m_UVPan{0.5f};           // the UV at the view's centre
+  float m_UVZoom = 1.0f;
+  Tool m_UVTool = Tool::None;
+  int m_UVAxis = 0;                  // 0 free, 1 U, 2 V
+  std::vector<std::pair<uint32_t, uint32_t>> m_UVCorners; // (face, corner) the tool moves
+  std::vector<glm::vec2> m_UVBase;
+  glm::vec2 m_UVPivot{0.0f};
+  glm::vec2 m_UVStartMouse{0.0f};
+  bool m_UVPressed = false, m_UVBoxSelecting = false;
+  glm::vec2 m_UVPressPosition{0.0f};
+
+  // Paint
+  TexturePainter m_Painter;
+  TexturePainter::Brush m_Brush;
+  AssetHandle m_PainterFor = 0;
+  uint64_t m_PainterMeshVersion = ~0ull;
+  int m_PaintResolution = 1024;
+  bool m_Painting = false;
+  glm::vec3 m_LastDab{0.0f};
+  bool m_CursorValid = false;
+  glm::vec3 m_CursorPoint{0.0f}, m_CursorNormal{0.0f, 1.0f, 0.0f};
 };
 
 } // namespace CatEngine
