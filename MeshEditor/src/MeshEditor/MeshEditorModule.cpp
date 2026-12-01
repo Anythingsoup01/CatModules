@@ -17,6 +17,7 @@ public:
                                           [](AssetHandle handle) { MeshEditorPanel::Open(handle); });
     // G, S, X, Ctrl+Z, Ctrl+S... in the Mesh Editor are its own, not the scene's.
     EditorExtensions::RegisterKeyboardCapture([] { return MeshEditorPanel::IsFocused(); });
+    EditorExtensions::RegisterEditingFocus([] { return MeshEditorPanel::IsShowing(); });
   }
 };
 

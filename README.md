@@ -7,8 +7,9 @@ or off takes a restart, not a rebuild.
 | Module | What it adds | Needs |
 |---|---|---|
 | `CodeEditor` | The Sources panel: scripts and text files with highlighting, VS Code or Vim (LazyVim) keys, and language servers (clangd, glsl_analyzer) | |
-| `ShaderEditor` | Shader assets as code or a node graph (sprite, lit mesh or unlit mesh targets), with a live 2D or 3D preview | `CodeEditor` |
-| `MeshEditor` | Model meshes (Blender-style edit mode, tool strip and sidebar: select, move / rotate / scale, extrude, inset, delete, merge), map UVs (seams, LSCM unwrap, smart / cube / view projection, packing, a UV editor), paint textures Substance-style (colour, roughness, metallic), export OBJ | |
+| `ShaderEditor` | Shader assets as code or a node graph (sprite, lit mesh or unlit mesh targets), with a live 2D or 3D preview; the material editor (a material's maps, UVs and emission beside its shader) | `CodeEditor` |
+| `MeshEditor` | Model meshes (Blender-style edit mode, tool strip and sidebar: select, move / rotate / scale, extrude, inset, loop cut, bevel, knife, delete, merge), map UVs (seams, LSCM unwrap, smart / cube / view projection, packing, a UV editor), paint textures Substance-style (layers; colour, roughness, metallic and height; stencils), export glTF or OBJ | |
+| `TextureEditor` | Paint textures (brush, eraser, fill; new blank ones), and make their material maps (normal, metallic / roughness, occlusion, emission, height) and a material from them | |
 
 ## Turning modules on and off
 

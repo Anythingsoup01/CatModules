@@ -11,3 +11,4 @@ add_custom_target(CatModules) # builds every module
 add_subdirectory(CodeEditor)
 add_subdirectory(ShaderEditor)
 add_subdirectory(MeshEditor)
+add_subdirectory(TextureEditor)

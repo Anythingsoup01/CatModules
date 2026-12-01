@@ -339,7 +339,7 @@ bool MeshEditorPanel::BeginPaint() {
   if (!LoadEditable())
     return false;
   if (m_PainterFor != m_Mesh || !m_Painter.IsReady()) {
-    // Carries on from saved textures if there are any, else a fresh set at the mesh's colour.
+    // Carries on from what was saved, else a fresh set at the mesh's colour.
     std::filesystem::path dir;
     std::string base;
     PaintPaths(dir, base);
@@ -347,7 +347,9 @@ bool MeshEditorPanel::BeginPaint() {
     if (!m_Poly.Materials.empty())
       fill.Color = glm::vec3(m_Poly.Materials[0].BaseColor);
     m_Painter.GetFill() = fill;
-    if (!m_Painter.Load(dir / (base + "_BaseColor.png"), dir / (base + "_MetallicRoughness.png")))
+    // The layers if they were saved, else the flattened textures (as one layer), else fresh.
+    if (!m_Painter.Load(dir / (base + ".catpaint")) &&
+        !m_Painter.Import(dir / (base + "_BaseColor.png"), dir / (base + "_MetallicRoughness.png")))
       m_Painter.Create((uint32_t)m_PaintResolution, fill);
     m_PainterFor = m_Mesh;
     m_PainterMeshVersion = ~0ull;
@@ -397,19 +399,24 @@ void MeshEditorPanel::HandlePaintInput(bool hovered, const glm::vec2 &mouse) {
   }
 
   // A stroke: left-drag on the mesh (Alt+drag orbits instead).
-  auto dab = [&](const glm::vec3 &point) {
+  TexturePainter::Mask mask;
+  if (StencilReady())
+    mask = [this](const glm::vec3 &p) { return StencilAt(p); };
+  // Each dab joins the one before it (a capsule), so strokes stay smooth.
+  auto dab = [&](const glm::vec3 &point, const glm::vec3 *previous) {
     const glm::vec3 view = glm::normalize(point - EyePosition());
     const float radius = BrushRadiusAt(point);
-    m_Painter.Dab(m_Poly, m_Brush, point, radius, view);
+    m_Painter.Dab(m_Poly, m_Brush, point, radius, view, mask, previous);
     if (m_Brush.MirrorX) {
       const glm::vec3 mirrored(-point.x, point.y, point.z);
-      m_Painter.Dab(m_Poly, m_Brush, mirrored, radius, glm::vec3(-view.x, view.y, view.z));
+      const glm::vec3 mirroredPrevious = previous ? glm::vec3(-previous->x, previous->y, previous->z) : mirrored;
+      m_Painter.Dab(m_Poly, m_Brush, mirrored, radius, glm::vec3(-view.x, view.y, view.z), mask, previous ? &mirroredPrevious : nullptr);
     }
   };
-  if (!m_Painting && hovered && m_CursorValid && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !io.KeyAlt) {
+  if (!m_Painting && hovered && m_CursorValid && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !io.KeyAlt && !m_StencilGrab) {
     m_Painting = true;
     m_Painter.BeginStroke();
-    dab(m_CursorPoint);
+    dab(m_CursorPoint, nullptr);
     m_LastDab = m_CursorPoint;
   } else if (m_Painting) {
     if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
@@ -421,9 +428,14 @@ void MeshEditorPanel::HandlePaintInput(bool hovered, const glm::vec2 &mouse) {
       const glm::vec3 delta = m_CursorPoint - m_LastDab;
       const float distance = glm::length(delta);
       if (distance >= step) {
+        // (a segment that bends round the surface is split, so each piece stays near it)
         const int count = std::min((int)(distance / step), 256);
-        for (int i = 1; i <= count; ++i)
-          dab(m_LastDab + delta * ((float)i / count));
+        glm::vec3 previous = m_LastDab;
+        for (int i = 1; i <= count; ++i) {
+          const glm::vec3 point = m_LastDab + delta * ((float)i / count);
+          dab(point, &previous);
+          previous = point;
+        }
         m_LastDab = m_CursorPoint;
       }
     }
@@ -465,8 +477,9 @@ bool MeshEditorPanel::SavePaint() {
   PaintPaths(dir, base);
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
-  const std::filesystem::path colorPath = dir / (base + "_BaseColor.png"), mrPath = dir / (base + "_MetallicRoughness.png");
-  if (!m_Painter.Save(colorPath, mrPath)) {
+  const std::filesystem::path colorPath = dir / (base + "_BaseColor.png"), mrPath = dir / (base + "_MetallicRoughness.png"),
+                              normalPath = dir / (base + "_Normal.png");
+  if (!m_Painter.SaveTextures(colorPath, mrPath, normalPath) || !m_Painter.SaveProject(dir / (base + ".catpaint"))) {
     CE_API_ERROR("Couldn't write the painted textures into '{}'", dir.generic_string());
     return false;
   }
@@ -487,6 +500,7 @@ bool MeshEditorPanel::SavePaint() {
   };
   const AssetHandle colorTexture = assetFor(colorPath, ".cattextureasset");
   const AssetHandle mrTexture = assetFor(mrPath, ".cattextureasset");
+  const AssetHandle normalTexture = m_Painter.HasHeight() ? assetFor(normalPath, ".cattextureasset") : AssetHandle(0);
   const std::filesystem::path materialPath = dir / (base + "_Painted.catmaterial");
   AssetHandle material = 0;
   if (std::filesystem::exists(materialPath, ec)) {
@@ -500,8 +514,10 @@ bool MeshEditorPanel::SavePaint() {
     m->BaseColor = glm::vec4(1.0f);
     m->BaseColorTexture = colorTexture;
     m->MetallicRoughnessMap = mrTexture;
+    m->NormalMap = normalTexture;
     m->Roughness = 1.0f;
     m->Metallic = 1.0f;
+    am->MarkDirty(material); // (SaveAsset writes only assets marked dirty)
     am->SaveAsset(material);
     CE_API_INFO("Painted textures saved, with the material '{}' (put it on a Mesh Renderer using this mesh)",
                 am->GetMetaData(material).AssetName);
@@ -560,6 +576,35 @@ void MeshEditorPanel::DrawPaintSidebar() {
   ImGui::EndDisabled();
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayNormal))
     ImGui::SetTooltip("Tick the channels the brush paints");
+  ImGui::Checkbox("##PaintHeight", &m_Brush.PaintHeight);
+  ImGui::SameLine();
+  ImGui::BeginDisabled(!m_Brush.PaintHeight);
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  ImGui::SliderFloat("##Height", &m_Brush.Height, -1.0f, 1.0f, m_Brush.Height < 0.0f ? "Height %.2f (dent)" : "Height %.2f (raise)");
+  ImGui::EndDisabled();
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayNormal))
+    ImGui::SetTooltip("Bumps: raised or dented surface, saved as the normal map");
+
+  DrawLayers();
+
+  ImGui::SeparatorText("Stencil");
+  ImGui::Checkbox("Use", &m_StencilOn);
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+    ImGui::SetTooltip("An image over the view: the brush only paints where it's bright.\n"
+                      "Hold S: drag moves it, right-drag turns it, the wheel sizes it");
+  if (m_StencilOn) {
+    ImGuiDraw::TextureSlot("Image", "Bright paints, dark doesn't (its alpha too)", m_StencilTexture);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::SliderFloat("##StencilShow", &m_StencilShow, 0.0f, 1.0f, "Shown %.2f");
+    ImGui::Checkbox("Tile", &m_StencilTile);
+    ImGui::SameLine();
+    ImGui::Checkbox("Invert", &m_StencilInvert);
+    if (ImGui::SmallButton("Reset Placement")) {
+      m_StencilCenter = glm::vec2(0.5f);
+      m_StencilScale = 0.6f;
+      m_StencilAngle = 0.0f;
+    }
+  }
 
   ImGui::SeparatorText("Fill");
   TexturePainter::Fill &fill = m_Painter.GetFill();
@@ -571,10 +616,16 @@ void MeshEditorPanel::DrawPaintSidebar() {
   if (ImGui::Button("Fill Everything", ImVec2(w, 0.0f)))
     m_Painter.FillAll(fill);
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
-    ImGui::SetTooltip("Every texel at the fill (what the eraser paints back to)");
+    ImGui::SetTooltip("The colour and material under every layer");
 
   ImGui::SeparatorText("Texture Set");
   ImGui::Text("%u x %u", m_Painter.GetResolution(), m_Painter.GetResolution());
+  float bump = m_Painter.GetBumpStrength();
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  if (ImGui::SliderFloat("##Bump", &bump, 0.0f, 8.0f, "Bump Strength %.2f"))
+    m_Painter.SetBumpStrength(bump);
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+    ImGui::SetTooltip("How steep painted height makes the normal map");
   ImGui::SetNextItemWidth(w * 0.5f);
   const char *sizes[] = {"512", "1024", "2048", "4096"};
   int sizeIndex = m_PaintResolution <= 512 ? 0 : m_PaintResolution <= 1024 ? 1 : m_PaintResolution <= 2048 ? 2 : 3;
@@ -590,8 +641,8 @@ void MeshEditorPanel::DrawPaintSidebar() {
     SavePaint();
   ImGui::EndDisabled();
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayNormal))
-    ImGui::SetTooltip("<Mesh>_BaseColor.png and <Mesh>_MetallicRoughness.png beside the mesh, and a <Mesh>_Painted\n"
-                      "material using them (Ctrl+S)");
+    ImGui::SetTooltip("<Mesh>_BaseColor.png, <Mesh>_MetallicRoughness.png (and _Normal.png, with height) beside the\n"
+                      "mesh, a <Mesh>_Painted material using them, and <Mesh>.catpaint (the layers) (Ctrl+S)");
   ImGui::Spacing();
   ImGui::BeginDisabled(!m_Painter.CanUndo());
   if (ImGui::Button("Undo", ImVec2(w * 0.5f - 2.0f, 0.0f)))
@@ -602,6 +653,169 @@ void MeshEditorPanel::DrawPaintSidebar() {
   if (ImGui::Button("Redo", ImVec2(-FLT_MIN, 0.0f)))
     m_Painter.Undo(true);
   ImGui::EndDisabled();
+}
+
+// ---- Layers -----------------------------------------------------------------------------------------
+
+void MeshEditorPanel::DrawLayers() {
+  ImGui::SeparatorText("Layers");
+  const auto &layers = m_Painter.GetLayers();
+  const int active = m_Painter.GetActiveLayer();
+  // Top first, as in Substance (and every image editor).
+  if (ImGui::BeginChild("##Layers", ImVec2(0.0f, ImGui::GetFrameHeightWithSpacing() * std::clamp((float)layers.size(), 2.0f, 6.0f) + 4.0f),
+                        ImGuiChildFlags_Borders)) {
+    for (int i = (int)layers.size() - 1; i >= 0; --i) {
+      ImGui::PushID(i);
+      bool visible = layers[i].Visible;
+      if (ImGui::Checkbox("##Visible", &visible))
+        m_Painter.SetLayerVisible(i, visible);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+        ImGui::SetTooltip("Show or hide the layer");
+      ImGui::SameLine();
+      char label[160];
+      std::snprintf(label, sizeof(label), "%s%s", layers[i].Name.c_str(), layers[i].Opacity < 0.999f ? "  (faded)" : "");
+      if (ImGui::Selectable(label, i == active, ImGuiSelectableFlags_AllowOverlap)) {
+        m_Painter.SetActiveLayer(i);
+        m_LayerName = layers[i].Name;
+      }
+      ImGui::PopID();
+    }
+  }
+  ImGui::EndChild();
+  const float w = ImGui::GetContentRegionAvail().x, quarter = (w - 12.0f) / 4.0f;
+  if (ImGui::Button("Add", ImVec2(quarter, 0.0f))) {
+    m_Painter.AddLayer();
+    m_LayerName = m_Painter.GetLayers()[m_Painter.GetActiveLayer()].Name;
+  }
+  ImGui::SameLine(0.0f, 4.0f);
+  ImGui::BeginDisabled(layers.size() <= 1);
+  if (ImGui::Button("Delete", ImVec2(quarter, 0.0f)))
+    m_Painter.DeleteLayer(active);
+  ImGui::EndDisabled();
+  ImGui::SameLine(0.0f, 4.0f);
+  ImGui::BeginDisabled(active >= (int)layers.size() - 1);
+  if (ImGui::Button("Up", ImVec2(quarter, 0.0f)))
+    m_Painter.MoveLayer(active, +1);
+  ImGui::EndDisabled();
+  ImGui::SameLine(0.0f, 4.0f);
+  ImGui::BeginDisabled(active <= 0);
+  if (ImGui::Button("Down", ImVec2(-FLT_MIN, 0.0f)))
+    m_Painter.MoveLayer(active, -1);
+  ImGui::EndDisabled();
+
+  const int current = m_Painter.GetActiveLayer();
+  if (current >= 0 && current < (int)m_Painter.GetLayers().size()) {
+    const auto &layer = m_Painter.GetLayers()[current];
+    if (!ImGui::IsAnyItemActive() && m_LayerName != layer.Name && !ImGui::IsWindowFocused())
+      m_LayerName = layer.Name;
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    char name[128];
+    std::snprintf(name, sizeof(name), "%s", m_LayerName.empty() ? layer.Name.c_str() : m_LayerName.c_str());
+    if (ImGui::InputText("##LayerName", name, sizeof(name)))
+      m_LayerName = name;
+    if (ImGui::IsItemDeactivatedAfterEdit())
+      m_Painter.RenameLayer(current, m_LayerName);
+    float opacity = layer.Opacity;
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::SliderFloat("##LayerOpacity", &opacity, 0.0f, 1.0f, "Opacity %.2f"))
+      m_Painter.SetLayerOpacity(current, opacity);
+    if (ImGui::Button("Fill Layer", ImVec2(w * 0.5f - 2.0f, 0.0f)))
+      m_Painter.FillLayer(m_Brush);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+      ImGui::SetTooltip("The whole layer at the brush's ticked channels");
+    ImGui::SameLine(0.0f, 4.0f);
+    if (ImGui::Button("Clear Layer", ImVec2(-FLT_MIN, 0.0f)))
+      m_Painter.ClearLayer();
+  }
+}
+
+// ---- Stencil ----------------------------------------------------------------------------------------
+
+bool MeshEditorPanel::StencilReady() {
+  if (!m_StencilOn || !m_StencilTexture)
+    return false;
+  if (m_StencilLoadedFor != m_StencilTexture) {
+    m_StencilLoadedFor = m_StencilTexture;
+    m_StencilImage = {};
+    auto am = Project::GetActive()->GetEditorAssetManager();
+    if (am->IsAssetHandleValid(m_StencilTexture) && am->GetAssetType(m_StencilTexture) == AssetType::Texture2D) {
+      const auto path = std::filesystem::absolute(Project::GetAssetDirectory() / am->GetMetaData(m_StencilTexture).SourceFilePath);
+      if (!ImageOps::Load(path, m_StencilImage, /*bottomFirst*/ false))
+        CE_API_WARN("Stencil: couldn't read '{}'", path.generic_string());
+    }
+  }
+  return !m_StencilImage.Empty();
+}
+
+float MeshEditorPanel::StencilAt(const glm::vec3 &point) const {
+  glm::vec2 s;
+  if (m_StencilImage.Empty() || !Project(point, s))
+    return 0.0f;
+  const float height = m_StencilScale * m_ViewSize.y;
+  const float width = height * (float)m_StencilImage.Width / (float)m_StencilImage.Height;
+  const glm::vec2 offset = s - (m_ViewMin + m_StencilCenter * m_ViewSize);
+  const float c = std::cos(m_StencilAngle), sn = std::sin(m_StencilAngle);
+  const glm::vec2 local(offset.x * c + offset.y * sn, -offset.x * sn + offset.y * c); // turned back
+  float u = local.x / width + 0.5f, v = local.y / height + 0.5f;
+  if (m_StencilTile) {
+    u -= std::floor(u);
+    v -= std::floor(v);
+  } else if (u < 0.0f || v < 0.0f || u >= 1.0f || v >= 1.0f) {
+    return m_StencilInvert ? 1.0f : 0.0f;
+  }
+  // Bilinear: brightness times alpha.
+  const float fx = u * m_StencilImage.Width - 0.5f, fy = v * m_StencilImage.Height - 0.5f;
+  const int x0 = (int)std::floor(fx), y0 = (int)std::floor(fy);
+  const float tx = fx - x0, ty = fy - y0;
+  auto at = [&](int x, int y) {
+    x = std::clamp(x, 0, (int)m_StencilImage.Width - 1);
+    y = std::clamp(y, 0, (int)m_StencilImage.Height - 1);
+    const uint8_t *p = m_StencilImage.At((uint32_t)x, (uint32_t)y);
+    return (0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2]) / 255.0f * (p[3] / 255.0f);
+  };
+  const float value = glm::mix(glm::mix(at(x0, y0), at(x0 + 1, y0), tx), glm::mix(at(x0, y0 + 1), at(x0 + 1, y0 + 1), tx), ty);
+  return m_StencilInvert ? 1.0f - value : value;
+}
+
+void MeshEditorPanel::HandleStencilInput(bool hovered) {
+  ImGuiIO &io = ImGui::GetIO();
+  m_StencilGrab = StencilReady() && !m_Painting && !io.WantTextInput && !io.KeyCtrl &&
+                  (hovered || m_StencilGrab) && ImGui::IsKeyDown(ImGuiKey_S);
+  if (!m_StencilGrab)
+    return;
+  if (ImGui::IsMouseDown(ImGuiMouseButton_Left))
+    m_StencilCenter += glm::vec2(io.MouseDelta.x, io.MouseDelta.y) / glm::max(m_ViewSize, glm::vec2(1.0f));
+  if (ImGui::IsMouseDown(ImGuiMouseButton_Right))
+    m_StencilAngle += io.MouseDelta.x * 0.01f;
+  if (io.MouseWheel != 0.0f)
+    m_StencilScale = std::clamp(m_StencilScale * std::pow(1.1f, io.MouseWheel), 0.02f, 20.0f);
+}
+
+void MeshEditorPanel::DrawStencil() {
+  if (!StencilReady() || m_StencilShow <= 0.0f)
+    return;
+  auto am = Project::GetActive()->GetEditorAssetManager();
+  Ref<Texture2D> texture = AssetManager::GetAsset<Texture2D>(m_StencilTexture);
+  if (!texture)
+    return;
+  const float height = m_StencilScale * m_ViewSize.y;
+  const float width = height * (float)m_StencilImage.Width / (float)m_StencilImage.Height;
+  const glm::vec2 center = m_ViewMin + m_StencilCenter * m_ViewSize;
+  const float c = std::cos(m_StencilAngle), sn = std::sin(m_StencilAngle);
+  auto corner = [&](float u, float v) {
+    const glm::vec2 local((u - 0.5f) * width, (v - 0.5f) * height);
+    const glm::vec2 p = center + glm::vec2(local.x * c - local.y * sn, local.x * sn + local.y * c);
+    return ImVec2(p.x, p.y);
+  };
+  ImDrawList *draw = ImGui::GetWindowDrawList();
+  draw->PushClipRect(ImVec2(m_ViewMin.x, m_ViewMin.y), ImVec2(m_ViewMin.x + m_ViewSize.x, m_ViewMin.y + m_ViewSize.y), true);
+  // (engine textures have their bottom row first: the image's top is v = 1)
+  draw->AddImageQuad((ImTextureID)(uint64_t)texture->GetImGuiTextureID(), corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1),
+                     ImVec2(0, 1), ImVec2(1, 1), ImVec2(1, 0), ImVec2(0, 0), ImGui::GetColorU32(ImVec4(1, 1, 1, m_StencilShow)));
+  draw->AddPolyline(std::array<ImVec2, 4>{corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)}.data(), 4,
+                    m_StencilGrab ? IM_COL32(255, 200, 60, 220) : IM_COL32(255, 255, 255, 70), ImDrawFlags_Closed, 1.0f);
+  draw->PopClipRect();
+  (void)am;
 }
 
 } // namespace CatEngine

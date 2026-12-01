@@ -16,7 +16,10 @@ public:
     PanelManager::Get().AddPanel<ShaderEditorPanel>("ShaderEditorPanel", false);
     EditorExtensions::RegisterAssetOpener(AssetType::Shader, "Open in Shader Editor",
                                           [](AssetHandle handle) { ShaderEditorPanel::Open(handle); });
+    EditorExtensions::RegisterAssetOpener(AssetType::Material, "Edit Material",
+                                          [](AssetHandle handle) { ShaderEditorPanel::OpenMaterial(handle); });
     EditorExtensions::RegisterKeyboardCapture([] { return ShaderEditorPanel::IsFocused(); });
+    EditorExtensions::RegisterEditingFocus([] { return ShaderEditorPanel::IsShowing(); });
   }
 };
 

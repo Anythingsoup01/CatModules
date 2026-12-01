@@ -28,6 +28,7 @@ public:
                                             DrawLanguageServerSettings, "clangd and glsl_analyzer"});
     // Ctrl+S in a Sources tab saves the file, not the scene.
     EditorExtensions::RegisterKeyboardCapture([] { return SourcesPanel::IsFocused(); });
+    EditorExtensions::RegisterEditingFocus([] { return SourcesPanel::IsShowing(); });
   }
 
   void OnUpdate(Time) override {

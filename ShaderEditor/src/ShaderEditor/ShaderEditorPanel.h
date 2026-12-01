@@ -5,6 +5,7 @@
 #include "CatEngine/AssetManager/Assets/Shader/ShaderAsset.h"
 #include "CodeEditor/CodeEditor.h"
 #include "CatEngine/Renderer/Framebuffer.h"
+#include "CatEngine/Renderer/Material.h"
 
 #include <imgui.h>
 
@@ -33,8 +34,12 @@ public:
   // Opens the panel on a shader asset, brought to the front. Opened from closed, it docks as a
   // tab next to the scene Viewport (if that's docked); already open, it stays where it is.
   static void Open(AssetHandle shader);
+  // The material editor: a material's maps, UVs and emission beside its shader (when it has a
+  // custom one: its graph or code, as for a shader; else a preview, and New Shader).
+  static void OpenMaterial(AssetHandle material);
   // Whether it has keyboard focus (so Ctrl+S saves the shader, not the scene).
   static bool IsFocused();
+  static bool IsShowing(); // its tab is the one showing (the scene panels step aside)
 
   // The open shader, the canvas view (zoom, scroll), Show Code and the preview's settings.
   void SaveState(YAML::Emitter &out) const override;
@@ -49,6 +54,9 @@ private:
   void RenderMeshPreview(ShaderAsset &shader, const Ref<Texture2D> &texture);
 
   void Save();
+  void DrawMaterialMode(Material &material, const Ref<ShaderAsset> &shader);
+  void DrawMaterialSidebar(Material &material);
+  void SwitchShader(AssetHandle shader); // (the view reset for another graph)
   // Unsaved changes: an edit, or a mode other than the one on disk (switching back undoes it).
   bool IsDirty(const ShaderAsset &shader) const {
     return m_Dirty || (m_SavedMode && shader.Mode != *m_SavedMode);
@@ -71,6 +79,9 @@ private:
 
 private:
   AssetHandle m_Shader = 0;
+  AssetHandle m_Material = 0;       // the material mode's material (0: editing a shader)
+  Ref<Framebuffer> m_MaterialPreview;
+  int m_MaterialShape = 0;          // sphere, cube, plane
   bool m_Dirty = false;            // unsaved edits (code, graph); the mode is m_SavedMode's
   std::optional<ShaderAuthoring> m_SavedMode; // the mode on disk, known once the shader is drawn
   double m_CompileAt = -1.0;       // when to recompile (ImGui time); < 0 = nothing pending

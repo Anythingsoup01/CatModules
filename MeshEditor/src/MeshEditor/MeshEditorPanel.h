@@ -6,6 +6,7 @@
 #include "CatEngine/AssetManager/Asset.h"
 #include "CatEngine/Editor/EditorPanel.h"
 #include "CatEngine/Renderer/Framebuffer.h"
+#include "CatEngine/Renderer/ImageOps.h"
 #include "CatEngine/Renderer/Mesh.h"
 #include "CatEngine/Renderer/PolyMesh.h"
 
@@ -27,15 +28,20 @@ namespace CatEngine {
 //                   axis; click or Enter confirms, Esc or right-click cancels
 //   E               extrude the selected faces (then move them along their normal)
 //   I               inset the selected faces (the mouse sets how far)
+//   Ctrl+R          loop cut: hover an edge, click, slide the new loop, click
+//   Ctrl+B          bevel the selected edges (the mouse sets the width)
+//   K               knife: click points across the faces, Enter cuts (Shift+Enter: hidden too)
 //   X, Delete       delete (what by the selection mode); M merges vertices at their centre
 //   Ctrl+Z / Ctrl+Shift+Z undo / redo, Ctrl+S saves, F frames the selection
 //   middle-drag or Alt+drag orbits, right-drag pans
 //   UVs: seams (Mark / Clear Seam), Unwrap, Smart / Cube / View projection, Pack; the UV editor
 //   beside the view (click / box select faces, G / R / S, the wheel zooms, middle-drag pans)
 //
-// Paint mode, after Substance Painter: a material brush painting colour, roughness and metallic
-// onto the mesh (its UVs mustn't overlap). Drag paints; [ / ] size, E eraser, Ctrl+Z undo.
-// Saved as <Mesh>_BaseColor.png and <Mesh>_MetallicRoughness.png with a <Mesh>_Painted material.
+// Paint mode, after Substance Painter: a material brush painting colour, roughness, metallic and
+// height (bumps) into layers on the mesh (its UVs mustn't overlap), through a stencil image if
+// one's on (S + drag moves it). Drag paints; [ / ] size, E eraser, Ctrl+Z undo. Saved as
+// <Mesh>_BaseColor.png, _MetallicRoughness.png and _Normal.png (a texture set: the Assets panel
+// shows the maps under the colour) with a <Mesh>_Painted material, and <Mesh>.catpaint (layers).
 //
 // Edits show at once. A .catmesh (made here) updates everywhere it's used as it's edited, and
 // Save writes it. A model file (.glb, .obj...) or a primitive is saved as a new .catmesh.
@@ -48,13 +54,15 @@ public:
 
   static void Open(AssetHandle mesh);
   static bool IsFocused(); // its keys are its own (EditorExtensions keyboard capture)
+  static bool IsShowing(); // its tab is the one showing (the scene panels step aside)
 
 private:
   enum class Mode { Object = 0, Edit, Paint };
-  enum class Tool { None = 0, Grab, Rotate, Scale, Inset };
+  enum class Tool { None = 0, Grab, Rotate, Scale, Inset, LoopCut, Bevel, Knife };
   enum class Shading : int { Materials = 0, Clay };
   // The tool strip on the left of the view (as in Blender): what a drag in the view does.
   enum class ActiveTool : int { Select = 0, Move, Rotate, Scale, Extrude, Inset, Count };
+  enum class CutTool { LoopCut, Bevel, Knife };
   struct Snapshot {
     PolyMesh Mesh;
     MeshOps::Selection Selection;
@@ -87,7 +95,15 @@ private:
   void StartInset(const glm::vec2 &mouse);
   void DrawToolStrip(const glm::vec2 &viewMin);
   void DrawItemPanel();            // the selection's median, typed in (Blender's N panel)
-  bool ExportOBJ();
+  // Loop cut (Ctrl+R), bevel (Ctrl+B), knife (K): MeshEditorCut.cpp.
+  void StartCutTool(CutTool tool, const glm::vec2 &mouse);
+  bool HandleCutInput(bool hovered, const glm::vec2 &mouse); // true while a cut tool has the mouse
+  bool HandleCutKeys(const glm::vec2 &mouse);                // true if it used the keys
+  void UpdateBevel(const glm::vec2 &mouse);
+  void ApplyKnife(bool throughEverything);
+  void DrawCutOverlay(const glm::vec2 &mouse);
+  bool EdgeUnderMouse(const glm::vec2 &mouse, uint32_t &a, uint32_t &b, float &t) const;
+  bool Export(bool gltf); // a .glb (glTF) or .obj, wherever the user picks
 
   // ---- UVs (MeshEditorUVPaint.cpp) ----
   void DrawUVSidebar();
@@ -108,6 +124,13 @@ private:
   bool SavePaint();
   void PaintPaths(std::filesystem::path &dir, std::string &base) const;
   float BrushRadiusAt(const glm::vec3 &point) const; // the brush's size in world units there
+  void DrawLayers();
+  // The stencil: an image over the view masking the brush (S + drag moves it, S + right-drag
+  // turns it, S + wheel sizes it).
+  bool StencilReady();
+  float StencilAt(const glm::vec3 &point) const; // 0..1 where that spot is on screen
+  void HandleStencilInput(bool hovered);
+  void DrawStencil();
 
   // ---- Picking (screen pixels) ----
   bool Project(const glm::vec3 &p, glm::vec2 &screen) const;
@@ -179,6 +202,13 @@ private:
   glm::vec2 m_ToolStartMouse{0.0f};
 
   ActiveTool m_ActiveTool = ActiveTool::Select;
+
+  // Cut tools
+  bool m_LoopHover = false, m_LoopSliding = false;
+  uint32_t m_LoopA = 0, m_LoopB = 0;
+  float m_LoopT = 0.5f;
+  float m_BevelWidth = 0.0f, m_BevelMax = 0.0f;
+  std::vector<glm::vec2> m_KnifePoints; // on screen
   bool m_ToolFromDrag = false; // the tool came from a drag (the tool strip): it ends on release
 
   // UV editor
@@ -206,6 +236,18 @@ private:
   glm::vec3 m_LastDab{0.0f};
   bool m_CursorValid = false;
   glm::vec3 m_CursorPoint{0.0f}, m_CursorNormal{0.0f, 1.0f, 0.0f};
+  std::string m_LayerName; // (the active layer's name, being typed)
+
+  // Stencil
+  bool m_StencilOn = false;
+  AssetHandle m_StencilTexture = 0, m_StencilLoadedFor = 0;
+  ImageOps::Image m_StencilImage; // row 0 at the top
+  glm::vec2 m_StencilCenter{0.5f}; // in the view, 0..1
+  float m_StencilScale = 0.6f;     // its height, as a share of the view's
+  float m_StencilAngle = 0.0f;     // radians
+  float m_StencilShow = 0.35f;     // how strongly it's drawn over the view
+  bool m_StencilTile = false, m_StencilInvert = false;
+  bool m_StencilGrab = false;      // S held: the mouse moves, turns and sizes it
 };
 
 } // namespace CatEngine

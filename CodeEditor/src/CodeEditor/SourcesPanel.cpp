@@ -18,6 +18,9 @@
 
 namespace CatEngine {
 
+static int s_ShownFrame = -10; // the last frame its window was showing
+
+
 namespace {
 
 constexpr const char *kPanelID = "SourcesPanel";
@@ -131,6 +134,8 @@ bool SourcesPanel::CanOpen(const std::filesystem::path &path) {
       ".py",  ".cs",   ".cmake", ".ini", ".cfg",  ".toml", ".template", ".clangd"};
   return kText.contains(ext) || path.filename() == ".clangd" || path.filename() == "CMakeLists.txt";
 }
+
+bool SourcesPanel::IsShowing() { return s_ShownFrame >= ImGui::GetFrameCount() - 1; }
 
 bool SourcesPanel::IsFocused() {
   CE_PROFILE_FUNCTION();
@@ -603,6 +608,8 @@ void SourcesPanel::DrawTab(int index, int &closeTab) {
   const bool visible = ImGui::Begin(name.c_str(), &open, flags);
   ImGui::PopStyleVar();
   tab.WindowID = ImGui::GetCurrentWindow()->ID;
+  if (visible)
+    s_ShownFrame = ImGui::GetFrameCount();
   if (!open)
     closeTab = index;
   SourceFile *file = Find(tab.Path);

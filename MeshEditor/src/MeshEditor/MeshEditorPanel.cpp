@@ -24,6 +24,9 @@
 
 namespace CatEngine {
 
+static int s_ShownFrame = -10; // the last frame its window was showing
+
+
 namespace {
 constexpr const char *kPanelID = "MeshEditorPanel";
 constexpr const char *kWindowName = "###MeshEditor";
@@ -75,6 +78,8 @@ void MeshEditorPanel::Open(AssetHandle mesh) {
   panel->m_FocusPending = true;
   data.IsOpen = true;
 }
+
+bool MeshEditorPanel::IsShowing() { return s_ShownFrame >= ImGui::GetFrameCount() - 1; }
 
 bool MeshEditorPanel::IsFocused() {
   ImGuiContext *ctx = ImGui::GetCurrentContext();
@@ -586,6 +591,8 @@ void MeshEditorPanel::HandleEditKeys(const glm::vec2 &mouse) {
   const bool ctrl = io.KeyCtrl, shift = io.KeyShift, alt = io.KeyAlt;
   auto pressed = [](ImGuiKey key) { return ImGui::IsKeyPressed(key, false); };
 
+  if (HandleCutKeys(mouse))
+    return;
   if (m_Tool != Tool::None) {
     // Axis locks (the same key again frees it).
     const int axisKey = pressed(ImGuiKey_X) ? 1 : pressed(ImGuiKey_Y) ? 2 : pressed(ImGuiKey_Z) ? 3 : 0;
@@ -606,6 +613,10 @@ void MeshEditorPanel::HandleEditKeys(const glm::vec2 &mouse) {
     Undo(true);
   else if (ctrl && pressed(ImGuiKey_S))
     Save();
+  else if (ctrl && pressed(ImGuiKey_R))
+    StartCutTool(CutTool::LoopCut, mouse);
+  else if (ctrl && pressed(ImGuiKey_B))
+    StartCutTool(CutTool::Bevel, mouse);
   else if (ctrl)
     return;
   else if (pressed(ImGuiKey_1))
@@ -627,6 +638,8 @@ void MeshEditorPanel::HandleEditKeys(const glm::vec2 &mouse) {
     StartExtrude(mouse);
   else if (pressed(ImGuiKey_I))
     StartInset(mouse);
+  else if (pressed(ImGuiKey_K))
+    StartCutTool(CutTool::Knife, mouse);
   else if (pressed(ImGuiKey_W)) {
     m_ActiveTool = ActiveTool::Select; // (Blender's W: back to the select tool)
   } else if (pressed(ImGuiKey_X) || pressed(ImGuiKey_Delete)) {
@@ -647,6 +660,8 @@ void MeshEditorPanel::HandleEditKeys(const glm::vec2 &mouse) {
 
 void MeshEditorPanel::HandleEditInput(bool hovered, const glm::vec2 &mouse) {
   ImGuiIO &io = ImGui::GetIO();
+  if (HandleCutInput(hovered, mouse))
+    return;
   if (m_Tool != Tool::None) {
     UpdateTool(mouse);
     // From the tool strip: ends when the drag does. From a key: a click confirms.
@@ -713,6 +728,17 @@ void MeshEditorPanel::DrawToolStrip(const glm::vec2 &viewMin) {
       {ActiveTool::Extrude, "Extrude", "Drag to extrude the selected faces along their normal (or press E)"},
       {ActiveTool::Inset, "Inset", "Drag toward the faces to inset them (or press I)"},
   };
+  // The cut tools run as soon as they're picked (as their keys do).
+  struct CutEntry {
+    CutTool Tool;
+    const char *Label;
+    const char *Tip;
+  };
+  static const CutEntry cuts[] = {
+      {CutTool::LoopCut, "Loop Cut", "Hover an edge, click, then slide the new loop (Ctrl+R)"},
+      {CutTool::Bevel, "Bevel", "Bevel the selected edges; the mouse sets the width (Ctrl+B)"},
+      {CutTool::Knife, "Knife", "Click points across the faces, Enter cuts (K)"},
+  };
   ImGui::SetCursorScreenPos(ImVec2(viewMin.x + 6.0f, viewMin.y + 6.0f));
   ImGui::BeginGroup();
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(2.0f, 2.0f));
@@ -721,6 +747,17 @@ void MeshEditorPanel::DrawToolStrip(const glm::vec2 &viewMin) {
     ImGui::PushStyleColor(ImGuiCol_Button, active ? EditorTheme::Selection : ImVec4(0.12f, 0.12f, 0.14f, 0.85f));
     if (ImGui::Button(e.Label, ImVec2(64.0f, 0.0f)))
       m_ActiveTool = e.Tool;
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+      ImGui::SetTooltip("%s", e.Tip);
+  }
+  ImGui::Dummy(ImVec2(0.0f, 4.0f));
+  for (const CutEntry &e : cuts) {
+    const bool active = (e.Tool == CutTool::LoopCut && m_Tool == Tool::LoopCut) || (e.Tool == CutTool::Bevel && m_Tool == Tool::Bevel) ||
+                        (e.Tool == CutTool::Knife && m_Tool == Tool::Knife);
+    ImGui::PushStyleColor(ImGuiCol_Button, active ? EditorTheme::Selection : ImVec4(0.12f, 0.12f, 0.14f, 0.85f));
+    if (ImGui::Button(e.Label, ImVec2(64.0f, 0.0f)) && m_Tool == Tool::None)
+      StartCutTool(e.Tool, ImGui::GetIO().MousePos.x > 0 ? glm::vec2(ImGui::GetIO().MousePos.x, ImGui::GetIO().MousePos.y) : glm::vec2(0.0f));
     ImGui::PopStyleColor();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
       ImGui::SetTooltip("%s", e.Tip);
@@ -755,30 +792,44 @@ void MeshEditorPanel::DrawItemPanel() {
   }
 }
 
-bool MeshEditorPanel::ExportOBJ() {
+bool MeshEditorPanel::Export(bool gltf) {
   CE_PROFILE_FUNCTION();
   if (!LoadEditable())
     return false;
-  std::string chosen = FileDialog::SaveFile({{"Wavefront OBJ", "obj"}});
+  const char *extension = gltf ? ".glb" : ".obj";
+  std::string chosen = gltf ? FileDialog::SaveFile({{"glTF Binary", "glb"}}) : FileDialog::SaveFile({{"Wavefront OBJ", "obj"}});
   if (chosen.empty())
     return false;
   std::filesystem::path path = chosen;
-  if (path.extension() != ".obj")
-    path += ".obj";
-  // The painted base colour (if there is one) goes along as the first material's texture.
+  if (path.extension() != extension)
+    path += extension;
+  // The painted textures (if there are any) go along as the first material's.
   std::filesystem::path dir;
   std::string base;
   PaintPaths(dir, base);
-  std::vector<std::filesystem::path> textures(m_Poly.Materials.size());
   std::error_code ec;
-  if (!textures.empty() && std::filesystem::exists(dir / (base + "_BaseColor.png"), ec))
-    textures[0] = dir / (base + "_BaseColor.png");
+  auto painted = [&](const char *suffix) {
+    const std::filesystem::path file = dir / (base + suffix);
+    return std::filesystem::exists(file, ec) ? file : std::filesystem::path();
+  };
   std::string error;
-  if (!MeshExport::WriteOBJ(m_Poly, path, textures, error)) {
+  bool written;
+  if (gltf) {
+    std::vector<MeshExport::MaterialImages> images(m_Poly.Materials.size());
+    if (!images.empty())
+      images[0] = {painted("_BaseColor.png"), painted("_MetallicRoughness.png"), painted("_Normal.png")};
+    written = MeshExport::WriteGLB(m_Poly, path, images, error);
+  } else {
+    std::vector<std::filesystem::path> textures(m_Poly.Materials.size());
+    if (!textures.empty())
+      textures[0] = painted("_BaseColor.png");
+    written = MeshExport::WriteOBJ(m_Poly, path, textures, error);
+  }
+  if (!written) {
     CE_API_ERROR("Couldn't export '{}': {}", path.string(), error);
     return false;
   }
-  CE_API_INFO("Exported '{}' (and its .mtl): {} faces", path.filename().string(), m_Poly.Faces.size());
+  CE_API_INFO("Exported '{}'{}: {} faces", path.filename().string(), gltf ? "" : " (and its .mtl)", m_Poly.Faces.size());
   return true;
 }
 
@@ -810,6 +861,8 @@ void MeshEditorPanel::OnImGuiRender(bool &isOpen) {
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 4.0f));
   const bool visible = ImGui::Begin(title.c_str(), &isOpen, flags);
   ImGui::PopStyleVar();
+  if (visible)
+    s_ShownFrame = ImGui::GetFrameCount();
   if (focus) {
     ImGuiWindow *window = ImGui::GetCurrentWindow();
     if (window->DockNode && window->DockNode->TabBar)
@@ -827,7 +880,7 @@ void MeshEditorPanel::OnImGuiRender(bool &isOpen) {
   if (!mesh) {
     ImGui::Spacing();
     ImGui::TextDisabled("No mesh open.");
-    ImGui::TextDisabled("Double-click a mesh in the Assets panel, or pick one above.");
+    ImGui::TextDisabled("Select a mesh in the Assets panel and press Edit in the Inspector, or pick one above.");
     ImGui::End();
     return;
   }
@@ -987,11 +1040,23 @@ void MeshEditorPanel::DrawToolbar() {
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
     ImGui::SetTooltip("Drop the edits since the last save");
   ImGui::SameLine();
-  if (ImGui::Button("Export OBJ..."))
-    ExportOBJ();
+  if (ImGui::Button("Export..."))
+    ImGui::OpenPopup("##Export");
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
-    ImGui::SetTooltip("Write a Wavefront .obj (and .mtl) for Blender, Maya, ZBrush...: quads and n-gons, UVs,\n"
-                      "normals and materials (with the painted base colour, if there is one)");
+    ImGui::SetTooltip("Write the mesh for other programs (Blender, Maya, ZBrush, Godot, Unity...)");
+  if (ImGui::BeginPopup("##Export")) {
+    if (ImGui::MenuItem("glTF Binary (.glb)"))
+      Export(true);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+      ImGui::SetTooltip("One file: the shaded mesh, PBR materials and the painted textures inside it.\n"
+                        "The best fit for Blender, game engines and the web");
+    if (ImGui::MenuItem("Wavefront OBJ (.obj)"))
+      Export(false);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+      ImGui::SetTooltip("An .obj and .mtl every modelling program reads: quads and n-gons kept, UVs, normals,\n"
+                        "materials (with the painted base colour, if there is one)");
+    ImGui::EndPopup();
+  }
 }
 
 void MeshEditorPanel::DrawViewport(const Ref<Mesh> &mesh) {
@@ -1032,7 +1097,11 @@ void MeshEditorPanel::DrawViewport(const Ref<Mesh> &mesh) {
 
   // Keys: while the panel has focus (its own: EditorExtensions keeps the scene's away), and
   // not the UV editor's (it handles its own while the mouse is over it).
-  const bool busy = m_Tool != Tool::None || m_UVTool != Tool::None || m_Painting;
+  if (painting)
+    HandleStencilInput(hovered);
+  else
+    m_StencilGrab = false;
+  const bool busy = m_Tool != Tool::None || m_UVTool != Tool::None || m_Painting || m_StencilGrab;
   if ((ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) || hovered) && !m_UVHovered && !io.WantTextInput) {
     if (ImGui::IsKeyPressed(ImGuiKey_Tab, false) && !busy)
       m_Mode == Mode::Edit ? EndEdit() : (void)BeginEdit();
@@ -1081,16 +1150,31 @@ void MeshEditorPanel::DrawViewport(const Ref<Mesh> &mesh) {
     draw->AddRect(ImMin(a, b), ImMax(a, b), IM_COL32(255, 150, 40, 200));
   }
 
+  if (editing)
+    DrawCutOverlay(mouse);
+  if (painting)
+    DrawStencil();
+
   // The status line: what the keys do now.
   ImGui::SetCursorScreenPos(ImVec2(min.x, min.y + (float)height + 2.0f));
   const char *axisNames[] = {"", " along X", " along Y", " along Z", " along the normal"};
-  if (m_Tool != Tool::None) {
+  if (m_Tool == Tool::LoopCut) {
+    ImGui::TextColored(EditorTheme::Warning, m_LoopSliding ? "Loop Cut: move to slide, click or Enter confirms, Esc or right-click cancels"
+                                                           : "Loop Cut: hover an edge and click to cut across it, Esc cancels");
+  } else if (m_Tool == Tool::Bevel) {
+    ImGui::TextColored(EditorTheme::Warning, "Bevel %.3f: move away to widen, click or Enter confirms, Esc or right-click cancels",
+                       m_BevelWidth);
+  } else if (m_Tool == Tool::Knife) {
+    ImGui::TextColored(EditorTheme::Warning, "Knife: click points, Enter cuts (Shift+Enter through hidden faces too), Backspace "
+                                             "removes a point, Esc cancels");
+  } else if (m_Tool != Tool::None) {
     const char *tool = m_Tool == Tool::Grab ? "Move" : m_Tool == Tool::Rotate ? "Rotate" : m_Tool == Tool::Scale ? "Scale" : "Inset";
     ImGui::TextColored(EditorTheme::Warning, "%s%s: %s, Esc or right-click cancels%s", tool, axisNames[std::clamp(m_Axis, 0, 4)],
                        m_ToolFromDrag ? "release confirms" : "click or Enter confirms",
                        m_Tool != Tool::Inset ? "; X / Y / Z lock an axis" : "");
   } else if (editing) {
-    ImGui::TextDisabled("G move, R rotate, S scale, E extrude, I inset, X delete, M merge, A all, 1/2/3 mode, F frame, Tab object mode");
+    ImGui::TextDisabled("G move, R rotate, S scale, E extrude, I inset, Ctrl+R loop cut, Ctrl+B bevel, K knife, X delete, M merge, "
+                        "A all, 1/2/3 mode, F frame, Tab object mode");
   } else if (painting) {
     ImGui::TextDisabled("Drag paints, [ ] size, E eraser, Ctrl+Z undo, Alt+drag orbits, Ctrl+S saves the textures");
   } else {
@@ -1136,6 +1220,8 @@ void MeshEditorPanel::Render(const Ref<Mesh> &mesh, uint32_t width, uint32_t hei
       surface.MetallicRoughnessMap = m_Painter.GetMetallicRoughnessTexture();
       surface.Roughness = 1.0f;
       surface.Metallic = 1.0f;
+      if (m_Painter.HasHeight())
+        surface.NormalMap = m_Painter.GetNormalTexture();
     } else if (m_Shading == Shading::Clay || editing) { // (editing: plain, so the selection reads)
       surface = SurfaceMaterial{};
       surface.Color = glm::vec4(0.72f, 0.70f, 0.68f, 1.0f);
@@ -1170,6 +1256,7 @@ void MeshEditorPanel::Render(const Ref<Mesh> &mesh, uint32_t width, uint32_t hei
       SurfaceMaterial tint;
       tint.Color = glm::vec4(1.0f, 0.5f, 0.1f, 0.45f);
       tint.Emission = glm::vec3(0.35f, 0.15f, 0.0f);
+      tint.CastsShadow = false;
       Renderer3D::DrawMesh(glm::mat4(1.0f), m_Highlight, tint);
     }
   }

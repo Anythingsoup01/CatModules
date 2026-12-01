@@ -20,4 +20,17 @@ namespace CatEngine::MeshExport {
 bool WriteOBJ(const PolyMesh &mesh, const std::filesystem::path &path, const std::vector<std::filesystem::path> &textures,
               std::string &error);
 
+// glTF 2.0 binary (.glb), what Blender, Godot, Unity, Unreal and three.js read best: the shaded
+// mesh (triangles, a primitive per material) with metal / roughness PBR materials and their
+// images (PNG) inside the one file.
+struct MaterialImages {
+  std::filesystem::path BaseColor;
+  std::filesystem::path MetallicRoughness; // G roughness, B metallic (glTF's layout)
+  std::filesystem::path Normal;
+};
+// `images[i]`: material i's images (missing or short: none). With images, the factors they
+// scale are 1 (the image holds the values).
+bool WriteGLB(const PolyMesh &mesh, const std::filesystem::path &path, const std::vector<MaterialImages> &images,
+              std::string &error);
+
 } // namespace CatEngine::MeshExport

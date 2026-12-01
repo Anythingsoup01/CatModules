@@ -5,8 +5,10 @@ catmodule_add(MeshEditor
     src/MeshEditor/MeshEditorModule.cpp
     src/MeshEditor/MeshEditorPanel.cpp
     src/MeshEditor/MeshOps.cpp
+    src/MeshEditor/MeshOpsCut.cpp
     src/MeshEditor/MeshUV.cpp
     src/MeshEditor/MeshExport.cpp
     src/MeshEditor/TexturePainter.cpp
     src/MeshEditor/MeshEditorUVPaint.cpp
+    src/MeshEditor/MeshEditorCut.cpp
 )

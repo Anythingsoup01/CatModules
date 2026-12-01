@@ -43,6 +43,7 @@ public:
   static bool CanOpen(const std::filesystem::path &path); // text files Sources edits
   bool HasUnsavedChanges() const;
   static bool IsFocused(); // a Sources tab has keyboard focus (Ctrl+S is the tab's, not the scene's)
+  static bool IsShowing(); // a file's tab is the one showing (the scene panels step aside)
 
 private:
   struct SourceFile;

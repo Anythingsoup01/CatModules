@@ -2,6 +2,8 @@
 
 #include "ShaderEditorPanel.h"
 
+#include "CatEngine/Editor/MaterialUI.h"
+
 #include "CatEngine/AssetManager/AssetManager.h"
 #include "CatEngine/AssetManager/Assets/TextureAtlas/TextureAtlas.h"
 #include "CatEngine/Core/Formatter.h"
@@ -21,6 +23,9 @@
 #include <misc/cpp/imgui_stdlib.h>
 
 namespace CatEngine {
+
+static int s_ShownFrame = -10; // the last frame its window was showing
+
 
 namespace {
 
@@ -133,21 +138,47 @@ bool ShaderEditorPanel::IsFocused() {
   return window && window->WasActive && ctx->NavWindow->RootWindow == window->RootWindow;
 }
 
+bool ShaderEditorPanel::IsShowing() { return s_ShownFrame >= ImGui::GetFrameCount() - 1; }
+
+void ShaderEditorPanel::SwitchShader(AssetHandle shader) {
+  if (m_Shader == shader)
+    return;
+  m_Shader = shader;
+  m_Dirty = false;
+  m_SavedMode.reset();
+  m_CompileAt = -1.0;
+  m_Scroll = {0.0f, 0.0f};
+  m_FitPending = true; // its whole graph in view
+  m_SelectedNode = 0;
+  m_DragFrom = {};
+}
+
+void ShaderEditorPanel::OpenMaterial(AssetHandle material) {
+  auto panel = PanelManager::Get().GetPanel<ShaderEditorPanel>(kPanelID);
+  if (!panel)
+    return;
+  auto am = Project::GetActive()->GetEditorAssetManager();
+  Ref<Material> m = AssetManager::GetAsset<Material>(material);
+  if (!m)
+    return;
+  panel->m_Material = material;
+  const bool custom = m->Shader && am->IsAssetHandleValid(m->Shader) && am->GetAssetType(m->Shader) == AssetType::Shader;
+  panel->SwitchShader(custom ? m->Shader : AssetHandle(0));
+  PanelData &data = PanelManager::Get().GetPanelData(kPanelID);
+  if (!data.IsOpen)
+    panel->m_DockToViewport = true;
+  panel->m_FocusPending = true;
+  data.IsOpen = true;
+  PanelManager::Get().Serialize();
+}
+
 void ShaderEditorPanel::Open(AssetHandle shader) {
   CE_PROFILE_FUNCTION();
   auto panel = PanelManager::Get().GetPanel<ShaderEditorPanel>(kPanelID);
   if (!panel)
     return;
-  if (panel->m_Shader != shader) {
-    panel->m_Shader = shader;
-    panel->m_Dirty = false;
-    panel->m_SavedMode.reset();
-    panel->m_CompileAt = -1.0;
-    panel->m_Scroll = {0.0f, 0.0f};
-    panel->m_FitPending = true; // its whole graph in view
-    panel->m_SelectedNode = 0;
-    panel->m_DragFrom = {};
-  }
+  panel->m_Material = 0;
+  panel->SwitchShader(shader);
   PanelData &data = PanelManager::Get().GetPanelData(kPanelID);
   if (!data.IsOpen)
     panel->m_DockToViewport = true;
@@ -159,6 +190,8 @@ void ShaderEditorPanel::Open(AssetHandle shader) {
 void ShaderEditorPanel::SaveState(YAML::Emitter &out) const {
   CE_PROFILE_FUNCTION();
   out << YAML::Key << "Shader" << YAML::Value << m_Shader;
+  out << YAML::Key << "Material" << YAML::Value << m_Material;
+  out << YAML::Key << "MaterialShape" << YAML::Value << m_MaterialShape;
   out << YAML::Key << "Zoom" << YAML::Value << m_Zoom;
   out << YAML::Key << "Scroll" << YAML::Value << m_Scroll;
   out << YAML::Key << "ShowCode" << YAML::Value << m_ShowGeneratedCode;
@@ -174,6 +207,8 @@ void ShaderEditorPanel::LoadState(const YAML::Node &state) {
   CE_PROFILE_FUNCTION();
   // (Handles are checked as they're drawn: they may belong to another project.)
   m_Shader = state["Shader"].as<AssetHandle>(AssetHandle(0));
+  m_Material = state["Material"].as<AssetHandle>(AssetHandle(0));
+  m_MaterialShape = std::clamp(state["MaterialShape"].as<int>(0), 0, 2);
   m_SavedMode.reset();
   m_Zoom = std::clamp(state["Zoom"].as<float>(1.0f), kMinZoom, kMaxZoom);
   m_Scroll = state["Scroll"].as<glm::vec2>(glm::vec2(0.0f));
@@ -227,10 +262,26 @@ void ShaderEditorPanel::OnImGuiRender(bool &isOpen) {
     shader = std::static_pointer_cast<ShaderAsset>(am->GetAsset(m_Shader));
   if (shader && !m_SavedMode)
     m_SavedMode = shader->Mode;
+  Ref<Material> material;
+  if (am && m_Material && am->IsAssetHandleValid(m_Material) && am->GetAssetType(m_Material) == AssetType::Material)
+    material = AssetManager::GetAsset<Material>(m_Material);
+  if (material) {
+    // The material's shader is the one shown (it may have been changed in its Shader slot).
+    const bool custom = material->Shader && am->IsAssetHandleValid(material->Shader) && am->GetAssetType(material->Shader) == AssetType::Shader;
+    const AssetHandle wanted = custom ? material->Shader : AssetHandle(0);
+    if (wanted != m_Shader && !(shader && IsDirty(*shader))) {
+      SwitchShader(wanted);
+      shader = wanted ? std::static_pointer_cast<ShaderAsset>(am->GetAsset(wanted)) : nullptr;
+      if (shader)
+        m_SavedMode = shader->Mode;
+    }
+  }
 
   // "###" keeps one window (and its docking) whatever the title says.
-  std::string title = "Shader Editor";
-  if (shader)
+  std::string title = material ? "Material Editor" : "Shader Editor";
+  if (material)
+    title += " - " + am->GetMetaData(m_Material).AssetName + (shader && IsDirty(*shader) ? " *" : "");
+  else if (shader)
     title += " - " + am->GetMetaData(m_Shader).AssetName + (IsDirty(*shader) ? " *" : "");
   title += "###ShaderEditor";
 
@@ -250,6 +301,8 @@ void ShaderEditorPanel::OnImGuiRender(bool &isOpen) {
   const bool visible = ImGui::Begin(title.c_str(), &isOpen,
                                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
   ImGui::PopStyleVar();
+  if (visible)
+    s_ShownFrame = ImGui::GetFrameCount();
   if (focus) {
     // A docked window behind another tab: select its tab too (focus alone may not).
     ImGuiWindow *window = ImGui::GetCurrentWindow();
@@ -262,10 +315,15 @@ void ShaderEditorPanel::OnImGuiRender(bool &isOpen) {
     return;
   }
 
+  if (material) {
+    DrawMaterialMode(*material, shader);
+    ImGui::End();
+    return;
+  }
   if (!shader) {
     ImGui::Spacing();
     ImGui::TextDisabled("No shader open.");
-    ImGui::TextDisabled("Double-click a shader in the Assets panel, or right-click there > Create Shader.");
+    ImGui::TextDisabled("Select a shader in the Assets panel and press Edit in the Inspector, or right-click there > Create Shader.");
     ImGui::End();
     return;
   }
@@ -299,6 +357,96 @@ void ShaderEditorPanel::OnImGuiRender(bool &isOpen) {
   }
 
   ImGui::End();
+}
+
+// ---- Material mode ------------------------------------------------------------------------------------
+
+void ShaderEditorPanel::DrawMaterialMode(Material &material, const Ref<ShaderAsset> &shader) {
+  CE_PROFILE_FUNCTION();
+  auto am = Project::GetActive()->GetEditorAssetManager();
+  if (shader) {
+    if (m_CompileAt >= 0.0 && ImGui::GetTime() >= m_CompileAt) {
+      shader->Compile();
+      m_CompileAt = -1.0;
+    }
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::GetIO().KeyCtrl &&
+        ImGui::IsKeyPressed(ImGuiKey_S, false))
+      Save();
+    DrawToolbar(*shader);
+  } else {
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Surface: the built-in lit shader.");
+    ImGui::SameLine();
+    if (ImGui::Button("New Shader for It")) {
+      // A Lit Mesh shader beside the material, which it then draws with.
+      const auto &meta = am->GetMetaData(m_Material);
+      const auto dir = std::filesystem::absolute(Project::GetAssetDirectory() / meta.SourceFilePath).parent_path();
+      if (AssetHandle made = CreateNewShader(dir, meta.AssetName + "_Shader", ShaderTarget::LitMesh)) {
+        material.Shader = made;
+        am->MarkDirty(m_Material);
+        am->SaveAsset(m_Material);
+        if (auto created = std::static_pointer_cast<ShaderAsset>(am->GetAsset(made)))
+          created->Compile();
+      }
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+      ImGui::SetTooltip("Make a Lit Mesh shader for this material (a node graph to start from: the built-in surface),\n"
+                        "and edit it here");
+  }
+
+  if (ImGui::BeginTable("##MaterialLayout", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoPadOuterX,
+                        ImGui::GetContentRegionAvail())) {
+    ImGui::TableSetupColumn("Editor", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn("Material", ImGuiTableColumnFlags_WidthFixed, 330.0f);
+    ImGui::TableNextRow();
+    ImGui::TableSetColumnIndex(0);
+    if (shader) {
+      if (shader->Mode == ShaderAuthoring::Code)
+        DrawCodeEditor(*shader);
+      else
+        DrawNodeEditor(*shader);
+    } else {
+      // A big preview to turn.
+      const ImVec2 avail = ImGui::GetContentRegionAvail();
+      const float side = std::max(64.0f, std::min(avail.x, avail.y) - 8.0f);
+      MaterialUI::RenderPreview(m_MaterialPreview, material, (uint32_t)side, (MaterialUI::PreviewShape)m_MaterialShape, m_PreviewYaw,
+                                m_PreviewPitch);
+      ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail.x - side) * 0.5f);
+      ImGui::Image((ImTextureID)(uint64_t)m_MaterialPreview->GetColorAttachmentImGuiID(0), ImVec2(side, side), ImVec2(0, 1), ImVec2(1, 0));
+      if (ImGui::IsItemHovered() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+        m_PreviewYaw -= ImGui::GetIO().MouseDelta.x * 0.01f;
+        m_PreviewPitch = std::clamp(m_PreviewPitch + ImGui::GetIO().MouseDelta.y * 0.01f, -1.45f, 1.45f);
+      }
+    }
+    ImGui::TableSetColumnIndex(1);
+    if (ImGui::BeginChild("##MaterialPane", ImVec2(0.0f, 0.0f)))
+      DrawMaterialSidebar(material);
+    ImGui::EndChild();
+    ImGui::EndTable();
+  }
+}
+
+void ShaderEditorPanel::DrawMaterialSidebar(Material &material) {
+  CE_PROFILE_FUNCTION();
+  ImGui::Indent(6.0f);
+  // The material as it draws (with its shader, once that compiles), when the big view is the graph.
+  const float stable = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x * 2.0f - ImGui::GetStyle().ScrollbarSize - 6.0f;
+  const float side = std::max(64.0f, std::min(stable, 300.0f)); // (not by what's left: the scrollbar would come and go)
+  if (m_Shader) {
+    MaterialUI::RenderPreview(m_MaterialPreview, material, (uint32_t)side, (MaterialUI::PreviewShape)m_MaterialShape, m_PreviewYaw,
+                              m_PreviewPitch);
+    ImGui::Image((ImTextureID)(uint64_t)m_MaterialPreview->GetColorAttachmentImGuiID(0), ImVec2(side, side), ImVec2(0, 1), ImVec2(1, 0));
+    if (ImGui::IsItemHovered() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+      m_PreviewYaw -= ImGui::GetIO().MouseDelta.x * 0.01f;
+      m_PreviewPitch = std::clamp(m_PreviewPitch + ImGui::GetIO().MouseDelta.y * 0.01f, -1.45f, 1.45f);
+    }
+  }
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  const char *shapes[] = {"Sphere", "Cube", "Plane"};
+  ImGui::Combo("##MaterialShape", &m_MaterialShape, shapes, 3);
+  const bool changed = MaterialUI::DrawProperties(material, /*showShader*/ true);
+  MaterialUI::SaveWhenSettled(m_Material, changed);
+  ImGui::Unindent(6.0f);
 }
 
 void ShaderEditorPanel::DrawToolbar(ShaderAsset &shader) {
@@ -958,7 +1106,8 @@ void ShaderEditorPanel::DrawPreview(ShaderAsset &shader) {
 
   ImGui::Indent(8.0f);
   ImGui::Spacing();
-  const float side = std::max(64.0f, std::min(ImGui::GetContentRegionAvail().x - 8.0f, 360.0f));
+  const float stable = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x * 2.0f - ImGui::GetStyle().ScrollbarSize - 8.0f;
+  const float side = std::max(64.0f, std::min(stable, 360.0f)); // (not by what's left: the scrollbar would come and go)
   ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (ImGui::GetContentRegionAvail().x - 8.0f - side) * 0.5f));
   ImGui::Image((ImTextureID)(uint64_t)m_PreviewFramebuffer->GetColorAttachmentImGuiID(0), ImVec2(side, side),
                ImVec2(0, 1), ImVec2(1, 0));
