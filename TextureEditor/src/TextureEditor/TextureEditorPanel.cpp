@@ -404,11 +404,35 @@ void TextureEditorPanel::DrawView(const glm::vec2 &size) {
   draw->AddRect(ImVec2(lo.x, lo.y), ImVec2(lo.x + extent.x, lo.y + extent.y), IM_COL32(255, 255, 255, 60));
   if (m_Mode == Mode::Paint) {
     HandlePaint(hovered, glm::vec2(io.MousePos.x, io.MousePos.y), lo, extent);
-    // The brush: its size on screen.
-    if (hovered && m_PaintTool != PaintTool::Fill) {
-      const float radius = m_Brush.Size * 0.5f * extent.x / (float)m_Source.Width;
-      draw->AddCircle(io.MousePos, std::max(radius, 1.0f), IM_COL32(255, 255, 255, 200), 48, 1.5f);
-      draw->AddCircle(io.MousePos, std::max(radius * std::max(m_Brush.Hardness, 0.05f), 1.0f), IM_COL32(255, 255, 255, 90), 48, 1.0f);
+    // The brush: its tip, at its size on screen (and its hard core, fainter).
+    if (hovered && (m_PaintTool == PaintTool::Brush || m_PaintTool == PaintTool::Eraser || m_PaintTool == PaintTool::Line ||
+                    (IsShapeTool(m_PaintTool) && !m_ShapeFilled))) {
+      const float scale = extent.x / (float)m_Source.Width;
+      const float radius = std::max(m_Brush.Size * 0.5f * scale, 1.0f);
+      const float angle = glm::radians(m_Brush.Angle), c = std::cos(angle), s = std::sin(angle);
+      auto outline = [&](float size, ImU32 color, float thickness) {
+        std::vector<glm::vec2> points; // the tip's edge, unturned, in its radius
+        switch (m_Brush.Shape) {
+          case Canvas::Tip::Square: points = {{1, 1}, {-1, 1}, {-1, -1}, {1, -1}}; break;
+          case Canvas::Tip::Diamond: points = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}}; break;
+          case Canvas::Tip::Flat:
+            for (int i = 0; i < 32; ++i)
+              points.emplace_back(std::cos(i * 6.2831853f / 32), 0.25f * std::sin(i * 6.2831853f / 32));
+            break;
+          default:
+            draw->AddCircle(io.MousePos, size, color, 48, thickness);
+            return;
+        }
+        std::vector<ImVec2> screen;
+        for (const glm::vec2 &q : points) // (turned, then the image's rows going up)
+          screen.emplace_back(io.MousePos.x + (c * q.x - s * q.y) * size, io.MousePos.y - (s * q.x + c * q.y) * size);
+        draw->AddPolyline(screen.data(), (int)screen.size(), color, ImDrawFlags_Closed, thickness);
+      };
+      outline(radius, IM_COL32(255, 255, 255, 200), 1.5f);
+      outline(std::max(radius * std::max(m_Brush.Hardness, 0.05f), 1.0f), IM_COL32(255, 255, 255, 90), 1.0f);
+    } else if (hovered && IsShapeTool(m_PaintTool)) { // (a filled shape: a crosshair)
+      draw->AddLine(ImVec2(io.MousePos.x - 7, io.MousePos.y), ImVec2(io.MousePos.x + 7, io.MousePos.y), IM_COL32(255, 255, 255, 200));
+      draw->AddLine(ImVec2(io.MousePos.x, io.MousePos.y - 7), ImVec2(io.MousePos.x, io.MousePos.y + 7), IM_COL32(255, 255, 255, 200));
     }
   }
   draw->PopClipRect();
@@ -580,6 +604,11 @@ void TextureEditorPanel::HandlePaint(bool hovered, const glm::vec2 &mouse, const
     if (ImGui::IsKeyPressed(ImGuiKey_B, false)) m_PaintTool = PaintTool::Brush;
     if (ImGui::IsKeyPressed(ImGuiKey_E, false) && !io.KeyCtrl) m_PaintTool = PaintTool::Eraser;
     if (ImGui::IsKeyPressed(ImGuiKey_G, false)) m_PaintTool = PaintTool::Fill;
+    if (!io.KeyCtrl) {
+      if (ImGui::IsKeyPressed(ImGuiKey_L, false)) m_PaintTool = PaintTool::Line;
+      if (ImGui::IsKeyPressed(ImGuiKey_R, false)) m_PaintTool = PaintTool::Rectangle;
+      if (ImGui::IsKeyPressed(ImGuiKey_O, false)) m_PaintTool = PaintTool::Ellipse;
+    }
     if (ImGui::IsKeyPressed(ImGuiKey_LeftBracket)) m_Brush.Size = std::max(m_Brush.Size / 1.15f, 1.0f);
     if (ImGui::IsKeyPressed(ImGuiKey_RightBracket)) m_Brush.Size = std::min(m_Brush.Size * 1.15f, 2048.0f);
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false)) m_Canvas.Undo(io.KeyShift);
@@ -595,9 +624,26 @@ void TextureEditorPanel::HandlePaint(bool hovered, const glm::vec2 &mouse, const
       m_Canvas.Fill(wrapped(glm::ivec2(glm::floor(pixel))), m_Brush.Color, m_FillTolerance, wrap);
       return;
     }
+    if (IsShapeTool(m_PaintTool)) { // (painted when the mouse comes up)
+      m_Shaping = true;
+      m_ShapeStart = pixel;
+      return;
+    }
     m_Stroking = true;
     m_Canvas.BeginStroke();
     m_LastPixel = pixel;
+  }
+  if (m_Shaping) {
+    const glm::vec2 end = ConstrainShape(m_ShapeStart, pixel);
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+      DrawShapePreview(m_ShapeStart, end, imageMin, extent);
+    } else {
+      m_Shaping = false;
+      if (end != m_ShapeStart) {
+        PaintShape(m_ShapeStart, end, wrap);
+        SourceChanged(true);
+      }
+    }
   }
   if (m_Stroking) {
     Canvas::Brush brush = m_Brush;
@@ -629,18 +675,52 @@ void TextureEditorPanel::DrawPaintSettings() {
   tool("Eraser (E)", PaintTool::Eraser, "Take paint off, to transparent");
   ImGui::SameLine(0.0f, 4.0f);
   tool("Fill (G)", PaintTool::Fill, "Flood the colour over the area of like colour");
+  tool("Line (L)", PaintTool::Line, "Drag a straight line, drawn with the brush (Shift: to 45 degrees)");
+  ImGui::SameLine(0.0f, 4.0f);
+  tool("Rect (R)", PaintTool::Rectangle, "Drag a rectangle, outlined with the brush or filled (Shift: a square)");
+  ImGui::SameLine(0.0f, 4.0f);
+  tool("Ellipse (O)", PaintTool::Ellipse, "Drag an ellipse, outlined with the brush or filled (Shift: a circle)");
   ImGui::ColorEdit4("Colour", &m_Brush.Color.x, ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf);
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
     ImGui::SetTooltip("Alt+click the texture to pick one from it");
+  if (m_PaintTool == PaintTool::Rectangle || m_PaintTool == PaintTool::Ellipse) {
+    ImGuiDraw::CheckBox("Filled", m_ShapeFilled);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+      ImGui::SetTooltip("Filled with the colour, or outlined with the brush");
+  }
+  const bool usesTip = m_PaintTool != PaintTool::Fill && !(IsShapeTool(m_PaintTool) && m_PaintTool != PaintTool::Line && m_ShapeFilled);
   if (m_PaintTool == PaintTool::Fill) {
     ImGuiDraw::Vec1("Tolerance", m_FillTolerance, 0.005f, 0.0f, 1.0f);
-  } else {
+  } else if (usesTip) {
+    // The tip: a row of its shapes.
+    ImGui::TextDisabled("Tip");
+    const float tipWidth = (w - 4.0f * ((int)Canvas::Tip::Count - 1)) / (float)Canvas::Tip::Count;
+    for (int t = 0; t < (int)Canvas::Tip::Count; ++t) {
+      if (t)
+        ImGui::SameLine(0.0f, 4.0f);
+      const Canvas::Tip tip = (Canvas::Tip)t;
+      ImGui::PushStyleColor(ImGuiCol_Button, m_Brush.Shape == tip ? EditorTheme::Selection : EditorTheme::Button);
+      if (ImGui::Button(Canvas::TipName(tip), ImVec2(tipWidth, 0.0f)))
+        m_Brush.Shape = tip;
+      ImGui::PopStyleColor();
+    }
     ImGuiDraw::Vec1("Size", m_Brush.Size, 0.5f, 1.0f, 2048.0f);
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
       ImGui::SetTooltip("In the texture's pixels ([ and ] change it)");
     ImGuiDraw::Vec1("Hardness", m_Brush.Hardness, 0.01f, 0.0f, 1.0f);
-    ImGuiDraw::Vec1("Opacity", m_Brush.Opacity, 0.01f, 0.0f, 1.0f);
+    if (m_Brush.Shape == Canvas::Tip::Square || m_Brush.Shape == Canvas::Tip::Diamond || m_Brush.Shape == Canvas::Tip::Flat) {
+      ImGuiDraw::Vec1("Angle", m_Brush.Angle, 1.0f, -180.0f, 180.0f);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+        ImGui::SetTooltip("The tip turned, in degrees");
+    }
+    if (m_Brush.Shape == Canvas::Tip::Spray) {
+      ImGuiDraw::Vec1("Density", m_Brush.Density, 0.005f, 0.01f, 1.0f);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+        ImGui::SetTooltip("How many of the pixels under the spray it paints");
+    }
   }
+  if (m_PaintTool != PaintTool::Fill)
+    ImGuiDraw::Vec1("Opacity", m_Brush.Opacity, 0.01f, 0.0f, 1.0f);
   ImGuiDraw::CheckBox("Wrap (Tiles)", m_Settings.Tiles);
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
     ImGui::SetTooltip("Strokes and fills run off one edge onto the other, for a texture that repeats");
@@ -654,6 +734,94 @@ void TextureEditorPanel::DrawPaintSettings() {
   if (ImGui::Button("Redo", ImVec2(-FLT_MIN, 0.0f)))
     m_Canvas.Undo(true);
   ImGui::EndDisabled();
+}
+
+glm::vec2 TextureEditorPanel::ConstrainShape(const glm::vec2 &a, glm::vec2 b) const {
+  if (!ImGui::GetIO().KeyShift)
+    return b;
+  const glm::vec2 d = b - a;
+  if (m_PaintTool == PaintTool::Line) { // to the nearest 45 degrees
+    const float step = 0.78539816f;
+    const float angle = std::round(std::atan2(d.y, d.x) / step) * step;
+    return a + glm::length(d) * glm::vec2(std::cos(angle), std::sin(angle));
+  }
+  const float side = std::max(std::abs(d.x), std::abs(d.y)); // a square or circle
+  return a + glm::vec2(std::copysign(side, d.x), std::copysign(side, d.y));
+}
+
+void TextureEditorPanel::PaintShape(const glm::vec2 &a, const glm::vec2 &b, bool wrap) {
+  CE_PROFILE_FUNCTION();
+  Canvas::Brush brush = m_Brush;
+  brush.Erase = false;
+  const glm::vec2 lo = glm::min(a, b), hi = glm::max(a, b);
+  m_Canvas.BeginStroke();
+  if (m_PaintTool == PaintTool::Line) {
+    m_Canvas.Segment(a, b, brush, wrap);
+  } else if (m_PaintTool == PaintTool::Rectangle) {
+    if (m_ShapeFilled) {
+      m_Canvas.Area(lo, hi, [lo, hi](const glm::vec2 &p) { // (its edges eased over a pixel)
+        const float inside = std::min(std::min(p.x - lo.x, hi.x - p.x), std::min(p.y - lo.y, hi.y - p.y));
+        return std::clamp(inside + 0.5f, 0.0f, 1.0f);
+      }, brush, wrap);
+    } else {
+      const glm::vec2 corners[] = {lo, {hi.x, lo.y}, hi, {lo.x, hi.y}};
+      for (int i = 0; i < 4; ++i)
+        m_Canvas.Segment(corners[i], corners[(i + 1) % 4], brush, wrap);
+    }
+  } else if (m_PaintTool == PaintTool::Ellipse) {
+    const glm::vec2 center = (lo + hi) * 0.5f, radii = glm::max((hi - lo) * 0.5f, glm::vec2(0.5f));
+    if (m_ShapeFilled) {
+      m_Canvas.Area(lo - 1.0f, hi + 1.0f, [center, radii](const glm::vec2 &p) {
+        const float r = glm::length((p - center) / radii);
+        return std::clamp((1.0f - r) * std::min(radii.x, radii.y) + 0.5f, 0.0f, 1.0f);
+      }, brush, wrap);
+    } else {
+      const int n = std::clamp((int)((radii.x + radii.y) * 1.5f), 24, 512);
+      glm::vec2 previous = center + glm::vec2(radii.x, 0.0f);
+      for (int i = 1; i <= n; ++i) {
+        const float t = (float)i / (float)n * 6.2831853f;
+        const glm::vec2 point = center + radii * glm::vec2(std::cos(t), std::sin(t));
+        m_Canvas.Segment(previous, point, brush, wrap);
+        previous = point;
+      }
+    }
+  }
+  m_Canvas.EndStroke();
+}
+
+void TextureEditorPanel::DrawShapePreview(const glm::vec2 &a, const glm::vec2 &b, const glm::vec2 &imageMin, const glm::vec2 &extent) {
+  ImDrawList *draw = ImGui::GetWindowDrawList();
+  auto screen = [&](const glm::vec2 &p) { // (pixels to the view: the image's rows go up)
+    return ImVec2(imageMin.x + p.x / (float)m_Source.Width * extent.x, imageMin.y + (1.0f - p.y / (float)m_Source.Height) * extent.y);
+  };
+  const ImVec2 sa = screen(a), sb = screen(b);
+  const ImVec2 lo(std::min(sa.x, sb.x), std::min(sa.y, sb.y)), hi(std::max(sa.x, sb.x), std::max(sa.y, sb.y));
+  const glm::vec4 &c = m_Brush.Color;
+  const ImU32 paint = ImGui::GetColorU32(ImVec4(c.r, c.g, c.b, 0.45f * std::max(c.a, 0.3f)));
+  const ImU32 guide = IM_COL32(255, 255, 255, 170);
+  const float thickness = std::max(m_Brush.Size * extent.x / (float)m_Source.Width, 1.0f);
+  const ImVec2 center((lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f), radii((hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f);
+  switch (m_PaintTool) {
+    case PaintTool::Line:
+      draw->AddLine(sa, sb, paint, thickness);
+      draw->AddLine(sa, sb, guide, 1.0f);
+      break;
+    case PaintTool::Rectangle:
+      if (m_ShapeFilled)
+        draw->AddRectFilled(lo, hi, paint);
+      else
+        draw->AddRect(lo, hi, paint, 0.0f, 0, thickness);
+      draw->AddRect(lo, hi, guide);
+      break;
+    case PaintTool::Ellipse:
+      if (m_ShapeFilled)
+        draw->AddEllipseFilled(center, radii, paint);
+      else
+        draw->AddEllipse(center, radii, paint, 0.0f, 0, thickness);
+      draw->AddEllipse(center, radii, guide);
+      break;
+    default: break;
+  }
 }
 
 bool TextureEditorPanel::SaveTexture() {

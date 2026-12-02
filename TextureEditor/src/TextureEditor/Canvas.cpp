@@ -19,12 +19,45 @@ float SegmentDistance(const glm::vec2 &p, const glm::vec2 &a, const glm::vec2 &b
   return glm::length(p - (a + ab * t));
 }
 
+// A spray's pixels: which of them it touches this stroke (0..1 per pixel, the same all stroke).
+float Hash(int x, int y, uint32_t seed) {
+  uint32_t h = (uint32_t)x * 0x8da6b343u ^ (uint32_t)y * 0xd8163841u ^ seed * 0xcb1ab31fu;
+  h ^= h >> 13;
+  h *= 0x5bd1e995u;
+  h ^= h >> 15;
+  return (h & 0xFFFFFF) / float(0x1000000);
+}
+
 } // namespace
+
+const char *Canvas::TipName(Tip tip) {
+  static const char *names[] = {"Round", "Square", "Diamond", "Flat", "Spray"};
+  return names[std::clamp((int)tip, 0, (int)Tip::Count - 1)];
+}
+
+float Canvas::TipCoverage(const Brush &brush, const glm::vec2 &offset) {
+  const float radius = std::max(brush.Size * 0.5f, 0.5f);
+  const float a = glm::radians(brush.Angle), c = std::cos(a), s = std::sin(a);
+  const glm::vec2 q = glm::vec2(c * offset.x + s * offset.y, -s * offset.x + c * offset.y) / radius; // (turned back)
+  float d = 0.0f;
+  switch (brush.Shape) {
+    case Tip::Square: d = std::max(std::abs(q.x), std::abs(q.y)); break;
+    case Tip::Diamond: d = std::abs(q.x) + std::abs(q.y); break;
+    case Tip::Flat: d = glm::length(glm::vec2(q.x, q.y / 0.25f)); break; // (a nib a quarter as thick as wide)
+    default: d = glm::length(q); break;
+  }
+  if (d >= 1.0f)
+    return 0.0f;
+  const float hardness = std::clamp(brush.Hardness, 0.0f, 0.999f);
+  const float e = std::clamp((d - hardness) / (1.0f - hardness), 0.0f, 1.0f);
+  return 1.0f - e * e * (3.0f - 2.0f * e);
+}
 
 void Canvas::BeginStroke() {
   if (m_Image.Empty())
     return;
   m_InStroke = true;
+  ++m_Seed;
   const size_t pixels = (size_t)m_Image.Width * m_Image.Height;
   m_Mask.assign(pixels, 0.0f);
   m_Before.resize(pixels * 4);
@@ -32,60 +65,91 @@ void Canvas::BeginStroke() {
   m_X1 = m_Y1 = -1;
 }
 
+void Canvas::Blend(int x, int y, float strength, const Brush &brush, bool wrap) {
+  const int w = (int)m_Image.Width, h = (int)m_Image.Height;
+  int px = x, py = y;
+  if (wrap) {
+    px = (px % w + w) % w;
+    py = (py % h + h) % h;
+  } else if (px < 0 || py < 0 || px >= w || py >= h) {
+    return;
+  }
+  if (brush.Shape == Tip::Spray && Hash(px, py, m_Seed) >= brush.Density)
+    return;
+  const size_t i = (size_t)py * w + px;
+  if (strength <= m_Mask[i])
+    return;
+  if (m_Mask[i] == 0.0f)
+    std::memcpy(&m_Before[i * 4], &m_Image.Pixels[i * 4], 4);
+  m_Mask[i] = strength;
+  const uint8_t *before = &m_Before[i * 4];
+  uint8_t *out = &m_Image.Pixels[i * 4];
+  const float alpha0 = before[3] / 255.0f;
+  if (brush.Erase) {
+    out[3] = ToByte(alpha0 * (1.0f - strength * brush.Opacity));
+  } else {
+    // Over: the brush's colour on top of what was there.
+    const float k = strength * brush.Opacity * brush.Color.a;
+    const float alpha = alpha0 + (1.0f - alpha0) * k;
+    for (int c = 0; c < 3; ++c) {
+      const float value = alpha > 1e-6f ? (before[c] / 255.0f * alpha0 * (1.0f - k) + brush.Color[c] * k) / alpha : brush.Color[c];
+      out[c] = ToByte(value);
+    }
+    out[3] = ToByte(alpha);
+  }
+  if (m_X1 < m_X0) {
+    m_X0 = m_X1 = px;
+    m_Y0 = m_Y1 = py;
+  } else {
+    m_X0 = std::min(m_X0, px);
+    m_Y0 = std::min(m_Y0, py);
+    m_X1 = std::max(m_X1, px);
+    m_Y1 = std::max(m_Y1, py);
+  }
+  m_Changed = true;
+}
+
 void Canvas::Segment(const glm::vec2 &a, const glm::vec2 &b, const Brush &brush, bool wrap) {
   CE_PROFILE_FUNCTION();
   if (!m_InStroke)
     return;
-  const int w = (int)m_Image.Width, h = (int)m_Image.Height;
   const float radius = std::max(brush.Size * 0.5f, 0.5f);
-  const float hardness = std::clamp(brush.Hardness, 0.0f, 0.999f);
-  const glm::vec2 lo = glm::min(a, b) - radius, hi = glm::max(a, b) + radius;
+  if (brush.Shape == Tip::Round || brush.Shape == Tip::Spray) {
+    // A round tip swept along the segment: each pixel by its distance to it.
+    const float hardness = std::clamp(brush.Hardness, 0.0f, 0.999f);
+    const glm::vec2 lo = glm::min(a, b) - radius, hi = glm::max(a, b) + radius;
+    for (int y = (int)std::floor(lo.y); y <= (int)std::ceil(hi.y); ++y)
+      for (int x = (int)std::floor(lo.x); x <= (int)std::ceil(hi.x); ++x) {
+        const float d = SegmentDistance(glm::vec2(x + 0.5f, y + 0.5f), a, b) / radius;
+        if (d >= 1.0f)
+          continue;
+        const float e = std::clamp((d - hardness) / (1.0f - hardness), 0.0f, 1.0f);
+        Blend(x, y, 1.0f - e * e * (3.0f - 2.0f * e), brush, wrap);
+      }
+    return;
+  }
+  // Other tips: stamped along it, close enough together to read as one stroke.
+  const float spacing = std::max(radius * 0.15f, 0.5f);
+  const int stamps = std::max(1, (int)std::ceil(glm::length(b - a) / spacing));
+  const float reach = radius * 1.42f; // (a turned square's corners)
+  for (int k = 0; k <= stamps; ++k) {
+    const glm::vec2 c = a + (b - a) * ((float)k / (float)stamps);
+    for (int y = (int)std::floor(c.y - reach); y <= (int)std::ceil(c.y + reach); ++y)
+      for (int x = (int)std::floor(c.x - reach); x <= (int)std::ceil(c.x + reach); ++x)
+        if (const float strength = TipCoverage(brush, glm::vec2(x + 0.5f, y + 0.5f) - c); strength > 0.0f)
+          Blend(x, y, strength, brush, wrap);
+  }
+}
+
+void Canvas::Area(const glm::vec2 &lo, const glm::vec2 &hi, const std::function<float(const glm::vec2 &)> &coverage,
+                  const Brush &brush, bool wrap) {
+  CE_PROFILE_FUNCTION();
+  if (!m_InStroke)
+    return;
   for (int y = (int)std::floor(lo.y); y <= (int)std::ceil(hi.y); ++y)
-    for (int x = (int)std::floor(lo.x); x <= (int)std::ceil(hi.x); ++x) {
-      int px = x, py = y;
-      if (wrap) {
-        px = (px % w + w) % w;
-        py = (py % h + h) % h;
-      } else if (px < 0 || py < 0 || px >= w || py >= h) {
-        continue;
-      }
-      const float d = SegmentDistance(glm::vec2(x + 0.5f, y + 0.5f), a, b) / radius;
-      if (d >= 1.0f)
-        continue;
-      const float e = std::clamp((d - hardness) / (1.0f - hardness), 0.0f, 1.0f);
-      const float strength = 1.0f - e * e * (3.0f - 2.0f * e);
-      const size_t i = (size_t)py * w + px;
-      if (strength <= m_Mask[i])
-        continue;
-      if (m_Mask[i] == 0.0f)
-        std::memcpy(&m_Before[i * 4], &m_Image.Pixels[i * 4], 4);
-      m_Mask[i] = strength;
-      const uint8_t *before = &m_Before[i * 4];
-      uint8_t *out = &m_Image.Pixels[i * 4];
-      const float alpha0 = before[3] / 255.0f;
-      if (brush.Erase) {
-        out[3] = ToByte(alpha0 * (1.0f - strength * brush.Opacity));
-      } else {
-        // Over: the brush's colour on top of what was there.
-        const float k = strength * brush.Opacity * brush.Color.a;
-        const float alpha = alpha0 + (1.0f - alpha0) * k;
-        for (int c = 0; c < 3; ++c) {
-          const float value = alpha > 1e-6f ? (before[c] / 255.0f * alpha0 * (1.0f - k) + brush.Color[c] * k) / alpha : brush.Color[c];
-          out[c] = ToByte(value);
-        }
-        out[3] = ToByte(alpha);
-      }
-      if (m_X1 < m_X0) {
-        m_X0 = m_X1 = px;
-        m_Y0 = m_Y1 = py;
-      } else {
-        m_X0 = std::min(m_X0, px);
-        m_Y0 = std::min(m_Y0, py);
-        m_X1 = std::max(m_X1, px);
-        m_Y1 = std::max(m_Y1, py);
-      }
-      m_Changed = true;
-    }
+    for (int x = (int)std::floor(lo.x); x <= (int)std::ceil(hi.x); ++x)
+      if (const float strength = coverage(glm::vec2(x + 0.5f, y + 0.5f)); strength > 0.0f)
+        Blend(x, y, std::min(strength, 1.0f), brush, wrap);
 }
 
 void Canvas::EndStroke() {
