@@ -18,7 +18,8 @@
 
 namespace CatEngine {
 
-static int s_ShownFrame = -10; // the last frame its window was showing
+static int s_ShownFrame = -10;      // the last frame a file's window was showing
+static int s_PanelShownFrame = -10; // the last frame the Sources panel itself was (its tab in front)
 
 
 namespace {
@@ -540,6 +541,8 @@ void SourcesPanel::OnImGuiRender(bool &isOpen) {
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
   const bool visible = ImGui::Begin("Sources", &isOpen, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
   ImGui::PopStyleVar();
+  if (visible)
+    s_PanelShownFrame = ImGui::GetFrameCount();
   if (focus) {
     ImGuiWindow *window = ImGui::GetCurrentWindow();
     if (window->DockNode && window->DockNode->TabBar)
@@ -608,8 +611,17 @@ void SourcesPanel::DrawTab(int index, int &closeTab) {
   const bool visible = ImGui::Begin(name.c_str(), &open, flags);
   ImGui::PopStyleVar();
   tab.WindowID = ImGui::GetCurrentWindow()->ID;
-  if (visible)
-    s_ShownFrame = ImGui::GetFrameCount();
+  // Showing (so the scene panels step aside) only where it can be seen: in the Sources panel
+  // while that's the tab in front, or docked somewhere of its own. A file in the panel's
+  // dockspace kept alive behind another tab can report visible on a frame the layout is
+  // rebuilt; counting that hid the Hierarchy and Inspector, which rebuilt the layout again: they
+  // flickered open and closed.
+  if (visible) {
+    ImGuiWindow *window = ImGui::GetCurrentWindow();
+    const bool inPanel = window->DockNode && ImGui::DockNodeGetRootNode(window->DockNode)->ID == m_DockspaceID;
+    if (!inPanel || s_PanelShownFrame == ImGui::GetFrameCount())
+      s_ShownFrame = ImGui::GetFrameCount();
+  }
   if (!open)
     closeTab = index;
   SourceFile *file = Find(tab.Path);
